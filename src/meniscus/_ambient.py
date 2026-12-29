@@ -1710,7 +1710,7 @@ def _fit_sample(blocks: Blocks, lineage: Tensor, state: Tensor, weight: Tensor, 
         lineage = parent[state]
     part = torch.unique(_parts(count, n, parent)[state], return_inverse=True)[1]
     types = _Types(blocks, lineage, part, weight, depth, M, theta)
-    main = [int(c) for c in torch.argsort(-types.n) if types.many[c] >= ENOUGH]
+    main = [int(c) for c in torch.argsort(-types.n) if types.many[c] >= ENOUGH and bool((types.Y[c] > 0).any())]
     if not main:
         warnings.warn(f"A sample of {len(depth)} droplets holds no cell type whose RNA lies in {ENOUGH} of them: its ambient RNA is judged on the largest type alone and may be missed.", UserWarning, stacklevel=4)
         main = [int(types.Y.sum(1).argmax())]
