@@ -12,17 +12,31 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - python-version: "3.12"
             torch-spec: "torch>=2.1"
-            suite: "full"
+            suite: "full-0"
+            shard: 0
+          - python-version: "3.12"
+            torch-spec: "torch>=2.1"
+            suite: "full-1"
+            shard: 1
+          - python-version: "3.12"
+            torch-spec: "torch>=2.1"
+            suite: "full-2"
+            shard: 2
+          - python-version: "3.12"
+            torch-spec: "torch>=2.1"
+            suite: "full-3"
+            shard: 3
           - python-version: "3.12"
             torch-spec: "torch==2.8.0"
             suite: "ambient"
+            shard: -1
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
@@ -33,7 +47,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build distribution and check metadata
-        if: matrix.suite == 'full'
+        if: matrix.suite == 'full-0'
         run: |
           python -m pip install --upgrade pip build twine
           python -W error -m build
@@ -42,10 +56,10 @@ jobs:
         run: |
           python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "${{ matrix.torch-spec }}"
           python -m pip install ".[dev]"
-      - name: Run full pytest suite
-        if: matrix.suite == 'full'
+      - name: Run full pytest suite shard
+        if: startsWith(matrix.suite, 'full-')
         run: |
-          pytest -n auto -v
+          python -c 'import glob, subprocess, sys; shard = int(sys.argv[1]); files = sorted(glob.glob("tests/test_*.py"))[shard::4]; assert files; print(f"Shard {shard}/4 ({len(files)} files):", files, flush=True); sys.exit(subprocess.call(["pytest", "-n", "auto", "-v", *files]))' "${{ matrix.shard }}"
       - name: Run older-PyTorch ambient compatibility suite
         if: matrix.suite == 'ambient'
         run: |

@@ -9,6 +9,18 @@
 
 # Changelog
 
+## [0.20.0] - 2026-12-29
+
+### Added
+- Native zero-dependency Panbiota PBX v1 (`.pbx`) single-cell reader (`read_pbx`, `PbxReader`, `PbxError`, `is_pbx_source`) supporting local paths, HTTP(S) Range URLs, optional `panbiota_atlas` delegation, Zstandard cell chunks, and automatic deflate-raw gene-shard fallback.
+- Direct `.pbx` and `.h5ad` path/URL ingestion across `Meniscus.fit()`, `fit_transform()` (including `empty_adata`), `transform()`, `denoise()`, and `denoise_iter()`, with strict `gene_id` / `gene_name` alignment and `save()`/`load()` persistence of `var_ids_`.
+- Command-line interface (`meniscus` / `python -m meniscus`) accepting `.pbx`, HTTP(S) `.pbx` URLs, and `.h5ad` inputs.
+
+### Fixed
+- Hardened multi-sample ambient lineage initialization against all-zero-row lineage edge cases in `src/meniscus/_ambient.py`.
+- Normalized delegated portal `obsm["X_meniscus"]` to `obsm["X_latent"]` and bypassed stale portal coordinates during `denoise()`/`denoise_iter()` on `.pbx` inputs.
+- Enforced pre-allocation header, directory, omitted-counts, and shard-table bounds raising `PbxError` on malformed `.pbx` files.
+
 All notable changes to Meniscus (`meniscus-sc`).
 
 ## v0.18.0 (2026-12-28)

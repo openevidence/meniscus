@@ -5,6 +5,7 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import pathlib
 import warnings
 from typing import Any, Iterator
@@ -28,6 +29,7 @@ from ._doublet import score_doublets_nb_pu, gpu_batched_knn, build_ivf_index
 from ._occupancy import estimate_sample_occupancy_blocks
 from ._alignment import fast_kmeans_anchors, batch_unique_safe_align, project_align_known_batches
 from ._denoising import _cuda_deterministic_scope, denoise_adaptive_manifold_eb, denoise_adaptive_manifold_eb_iter
+from ._pbx import PbxReader, is_pbx_source, read_pbx
 
 
 def _row_fp_col_weights(n_vars: int) -> np.ndarray:
@@ -68,6 +70,65 @@ def _csr_row_fingerprint(X_csr: sp.csr_matrix, row_totals: np.ndarray | None = N
 
 def _is_anndata(obj: Any) -> bool:
     return hasattr(obj, "X") and hasattr(obj, "obs") and hasattr(obj, "var") and hasattr(obj, "obsm")
+
+
+def _is_h5ad_path(obj: Any) -> bool:
+    return isinstance(obj, (str, os.PathLike)) and os.fspath(obj).lower().endswith(".h5ad")
+
+
+def _coerce_input(data: Any) -> tuple[Any, bool]:
+    """Load ``.pbx`` (local path, HTTP(S) URL, or PbxReader) or ``.h5ad`` path seamlessly."""
+    if is_pbx_source(data):
+        try:
+            return read_pbx(data, as_anndata=True), True
+        except ImportError:
+            if isinstance(data, PbxReader):
+                return data.read_counts_csr(), True
+            with PbxReader(data) as reader:
+                return reader.read_counts_csr(), True
+    if _is_h5ad_path(data):
+        try:
+            import anndata as ad
+        except ImportError as exc:
+            raise ImportError(
+                "Reading '.h5ad' paths directly requires optional dependency 'anndata'; "
+                "install 'meniscus-sc[anndata]'."
+            ) from exc
+        return ad.read_h5ad(os.fspath(data)), True
+    return data, False
+
+
+def _align_query_anndata_genes(adata_q: Any, var_names_ref: np.ndarray | None, var_ids_ref: np.ndarray | None) -> Any:
+    """Align a path-loaded query AnnData strictly by unique gene ID first, else unique gene name (never raw column index)."""
+    if var_names_ref is None:
+        return adata_q
+    ref_names_list = var_names_ref.tolist()
+    if var_ids_ref is not None and "gene_id" in adata_q.var.columns:
+        ref_ids_list = var_ids_ref.tolist()
+        q_ids = np.asarray(adata_q.var["gene_id"].astype(str), dtype=str)
+        if len(set(ref_ids_list)) == var_ids_ref.size:
+            if np.array_equal(q_ids, var_ids_ref) and np.array_equal(np.asarray(adata_q.var_names, dtype=str), var_names_ref):
+                return adata_q
+            id_pos = {g: i for i, g in enumerate(q_ids.tolist())}
+            if len(id_pos) == q_ids.size and all(g in id_pos for g in ref_ids_list):
+                perm = [id_pos[g] for g in ref_ids_list]
+                aligned = adata_q[:, perm].copy()
+                aligned.var_names = list(var_names_ref)
+                return aligned
+    q_names = np.asarray(adata_q.var_names, dtype=str)
+    if np.array_equal(q_names, var_names_ref):
+        return adata_q
+    if len(set(ref_names_list)) == var_names_ref.size:
+        # Reject reordered queries whose raw gene symbols are duplicated (unresolvable without unique gene_id)
+        if "gene_name" in adata_q.var.columns:
+            raw_q = adata_q.var["gene_name"].astype(str).tolist()
+            if len(set(raw_q)) != len(raw_q):
+                raise ValueError("Query genes contain duplicate gene_name symbols without unique gene_id; align genes first.")
+        name_pos = {g: i for i, g in enumerate(q_names.tolist())}
+        if len(name_pos) == q_names.size and all(g in name_pos for g in ref_names_list):
+            perm = [name_pos[g] for g in ref_names_list]
+            return adata_q[:, perm].copy()
+    raise ValueError("Query genes do not match fit_transform gene names or IDs; align genes first.")
 
 
 def _is_backed_matrix(X: Any) -> bool:
@@ -448,6 +509,25 @@ class Meniscus:
         self._fit_csr_fp_: str | None = None
         self._fit_clean_fp_: str | None = None
 
+    def fit(
+        self,
+        data: Any,
+        batch_key: str | None = None,
+        sample_key: str | None = None,
+        batch_idx: Any | None = None,
+        sample_idx: Any | None = None,
+        layer: str | None = None,
+        empty_profile: np.ndarray | None = None,
+        empty_adata: Any | None = None,
+        materialize_clean: bool = False,
+    ) -> "Meniscus":
+        """Fit Meniscus on an AnnData, sparse/dense matrix, ``.pbx`` path/URL, or ``.h5ad`` path and return ``self``."""
+        self.fit_transform(
+            data, batch_key=batch_key, sample_key=sample_key, batch_idx=batch_idx, sample_idx=sample_idx,
+            layer=layer, empty_profile=empty_profile, empty_adata=empty_adata, copy=False, materialize_clean=materialize_clean,
+        )
+        return self
+
     def fit_transform(
         self,
         data: Any,
@@ -502,6 +582,9 @@ class Meniscus:
         copy: bool = False,
         materialize_clean: bool = True,
     ) -> Any:
+        data, _ = _coerce_input(data)
+        if empty_adata is not None:
+            empty_adata, _ = _coerce_input(empty_adata)
         is_ad = _is_anndata(data)
         is_backed = False
         if is_ad:
@@ -888,6 +971,7 @@ class Meniscus:
         self.active_genes_ = active_genes
         self.n_vars_full_ = G_full
         self.var_names_ = np.asarray(adata.var_names, dtype=str) if is_ad else None
+        self.var_ids_ = np.asarray(adata.var["gene_id"].astype(str), dtype=str) if (is_ad and "gene_id" in adata.var.columns) else None
         self.theta_g_ = theta_g.detach()
         self.theta_full_ = theta_full
         self.ambient_fraction_ = rho_i
@@ -1142,7 +1226,10 @@ class Meniscus:
         if not self.fitted_:
             raise RuntimeError("Meniscus instance is not fitted yet. Call fit_transform first.")
 
+        data_new, from_path = _coerce_input(data_new)
         is_ad = _is_anndata(data_new)
+        if is_ad and from_path:
+            data_new = _align_query_anndata_genes(data_new, self.var_names_, getattr(self, "var_ids_", None))
         is_backed = False
         if is_ad:
             is_backed = bool(getattr(data_new, "isbacked", False))
@@ -1497,17 +1584,26 @@ class Meniscus:
         if not self.fitted_:
             raise RuntimeError("Meniscus instance is not fitted yet. Call fit_transform first.")
 
+        from_pbx = is_pbx_source(data)
+        data, from_path = _coerce_input(data)
+        if _is_anndata(data) and from_path:
+            data = _align_query_anndata_genes(data, self.var_names_, getattr(self, "var_ids_", None))
         use_sample = (sample_key is not None) or (sample_idx is not None)
         csr_fp: list | None = None
         if _is_anndata(data):
             X_in = data.layers[layer] if layer is not None else data.X
             is_backed_in = bool(getattr(data, "isbacked", False)) or _is_backed_matrix(X_in)
             X_csr = _backed_to_clean_csr(X_in) if _is_backed_matrix(X_in) else _to_clean_csr(X_in)
+            zm = data.obsm["X_meniscus"] if ("X_meniscus" in data.obsm and not from_pbx) else None
+            zm_ok = zm is not None and (
+                not from_path
+                or (getattr(zm, "ndim", -1) == 2 and getattr(zm, "shape", None) == (X_csr.shape[0], int(self.K_star_)))
+            )
             if Z is not None:
                 Z_use = Z
-            elif "X_meniscus" in data.obsm:
-                Z_use = data.obsm["X_meniscus"]
-            elif is_backed_in and (
+            elif zm_ok:
+                Z_use = zm
+            elif (is_backed_in or from_path) and (
                 getattr(self, "_fit_csr_fp_", None) is not None
                 or getattr(self, "_fit_clean_fp_", None) is not None
             ):
@@ -1596,7 +1692,7 @@ class Meniscus:
                     raise KeyError(f"Genes not found in fitted var_names: {missing[:5]}")
                 gene_indices = np.array([v_map[str(g)] for g in g_arr], dtype=np.int64)
 
-        return X_csr, np.asarray(Z_use, dtype=np.float32), b_np, phi_use, gene_indices, csr_fp
+        return X_csr, np.asarray(Z_use, dtype=np.float32), b_np, phi_use, gene_indices, csr_fp, data
 
     def _resolve_denoise_ambient_fraction(
         self,
@@ -1664,7 +1760,7 @@ class Meniscus:
         (zero-diagonal leave-self-out reversible co-neighbor operator) and ``(P_1, L)``
         for ``N > 100,000`` to bound sparse memory.
         """
-        X_csr, Z_use, b_np, phi_use, gene_indices, csr_fp = self._resolve_denoise_inputs(
+        X_csr, Z_use, b_np, phi_use, gene_indices, csr_fp, data_coerced = self._resolve_denoise_inputs(
             data, layer, batch_key, batch_idx, Z, genes, sample_key=sample_key, sample_idx=sample_idx
         )
         if Z_use.shape[1] == 0:
@@ -1681,7 +1777,7 @@ class Meniscus:
                 N_d = X_csr.shape[0]
                 return sp.csr_matrix((N_d, N_d), dtype=np.float32), L_row.astype(np.float32)
             return mu_out
-        amb_use = self._resolve_denoise_ambient_fraction(data, X_csr, Z, csr_fp=csr_fp)
+        amb_use = self._resolve_denoise_ambient_fraction(data_coerced, X_csr, Z, csr_fp=csr_fp)
         with _cuda_deterministic_scope(self.device):
             return denoise_adaptive_manifold_eb(
                 X_csr,
@@ -1715,7 +1811,7 @@ class Meniscus:
         fractions are available via ``adata.obs['meniscus_ambient_fraction']`` or row-order
         fingerprint match; passing an explicit ``Z`` skips ambient weighting (using ``L_j`` alone).
         """
-        X_csr, Z_use, b_np, phi_use, gene_indices, csr_fp = self._resolve_denoise_inputs(
+        X_csr, Z_use, b_np, phi_use, gene_indices, csr_fp, data_coerced = self._resolve_denoise_inputs(
             data, layer, batch_key, batch_idx, Z, genes, sample_key=sample_key, sample_idx=sample_idx
         )
         if Z_use.shape[1] == 0:
@@ -1736,7 +1832,7 @@ class Meniscus:
                     r1 = min(N_d, r0 + max(1, int(chunk_rows)))
                     yield r0, r1, (L_row[r0:r1, None] * p_sub[None, :]).astype(np.float32)
             return _gen_c()
-        amb_use = self._resolve_denoise_ambient_fraction(data, X_csr, Z, csr_fp=csr_fp)
+        amb_use = self._resolve_denoise_ambient_fraction(data_coerced, X_csr, Z, csr_fp=csr_fp)
         return denoise_adaptive_manifold_eb_iter(
             X_csr,
             Z_use,
@@ -1782,6 +1878,7 @@ class Meniscus:
             "batch_key": getattr(self, "batch_key_", None),
             "sample_key": getattr(self, "sample_key_", None),
             "has_var_names": self.var_names_ is not None,
+            "has_var_ids": getattr(self, "var_ids_", None) is not None,
             "has_ambient_fraction": getattr(self, "ambient_fraction_", None) is not None,
             "fit_csr_fp": getattr(self, "_fit_csr_fp_", None),
             "fit_clean_fp": getattr(self, "_fit_clean_fp_", None),
@@ -1804,6 +1901,8 @@ class Meniscus:
         }
         if self.var_names_ is not None:
             arrays["var_names"] = np.asarray(self.var_names_, dtype=np.str_)
+        if getattr(self, "var_ids_", None) is not None:
+            arrays["var_ids"] = np.asarray(self.var_ids_, dtype=np.str_)
         if getattr(self, "ambient_fraction_", None) is not None:
             arrays["ambient_fraction"] = np.asarray(self.ambient_fraction_, dtype=np.float32)
         dm_plan = self.spec_state_.get("dm_plan")
@@ -1907,6 +2006,7 @@ class Meniscus:
             m.active_genes_ = np.asarray(data["active_genes"], dtype=bool)
             m.n_vars_full_ = int(meta["n_vars_full"])
             m.var_names_ = np.asarray(data["var_names"], dtype=str) if meta.get("has_var_names") else None
+            m.var_ids_ = np.asarray(data["var_ids"], dtype=str) if ("var_ids" in data.files) else None
             m.theta_g_ = torch.as_tensor(data["theta_g"], dtype=torch.float32, device=dev)
             m.theta_full_ = np.asarray(data["theta_full"], dtype=np.float32)
             m.ambient_fraction_ = np.asarray(data["ambient_fraction"], dtype=np.float32) if "ambient_fraction" in data.files else None

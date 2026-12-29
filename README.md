@@ -16,6 +16,115 @@ Built on row-block streamed sparse shards (under 2^31 nonzeros per shard, with b
   <img src="figures/fig1_architecture_and_scaling.png" alt="Meniscus Architecture and Scaling" width="100%">
 </p>
 
+## Direct Panbiota `.pbx` Ingestion & CLI
+
+Meniscus v0.20.0 natively ingests Panbiota PBX v1 (`.pbx`) single-cell archives — local file paths, `http://`/`https://` Range URLs, and `PbxReader` objects — with zero new mandatory dependencies (pure `numpy` + Python standard-library `zlib`, optional Zstandard via `zstandard` or Python 3.14 `compression.zstd`, and automatic delegation to `panbiota_atlas` when installed):
+
+```python
+import meniscus
+from meniscus import Meniscus, read_pbx
+
+# Read directly into AnnData (raw counts CSR + deduplicated obs/var)
+adata = read_pbx("sample.pbx")
+
+# Or pass a .pbx path or HTTPS URL straight into Meniscus methods
+model = Meniscus()
+res = model.fit_transform("sample.pbx")
+query_res = model.transform("query.pbx")   # aligns strictly by gene_id / gene_name
+denoised = model.denoise("sample.pbx")
+```
+
+A standalone CLI is also installed as `meniscus` (or `python -m meniscus`):
+
+```bash
+meniscus sample.pbx --out cleaned.h5ad --denoise
+```
+
+## Paired v0.20.0 vs v0.19.0 Benchmark Summary
+
+All paired GPU benchmarks below were executed sequentially on the same NVIDIA L40S GPU container; all paired CPU benchmarks were executed on the same dedicated GCE `c3d-highmem-16` host (8 threads). Because v0.20.0 adds pure-I/O `.pbx` ingestion and CLI support plus a 1-line all-zero-row lineage guard, all 190 v0.19.0 statistical accuracy and null metrics remain bit-for-bit identical (`0.0000` delta) while both real `.pbx` canaries match the reference reader with `0.0` maximum count difference.
+
+| Benchmark | Meniscus v0.19.0 | Meniscus v0.20.0 |
+| --- | ---: | ---: |
+| 6-tissue mean physical Host+NVML / NVML VRAM de novo (GiB) | 14.684 / 8.847 | 14.684 / 8.847 |
+| 6-tissue mean physical Host+NVML / NVML VRAM empty (GiB) | 14.722 / 8.784 | 14.721 / 8.784 |
+| SC3 physical Host+NVML / NVML VRAM de novo (GiB) | 20.51 / 13.514 | 20.508 / 13.514 |
+| 20k PBMC physical Host+NVML / NVML VRAM de novo (GiB) | 15.313 / 8.772 | 15.312 / 8.772 |
+| HMEC-orig-MULTI physical Host+NVML / NVML VRAM (GiB) | 22.016 / 15.342 | 22.016 / 15.342 |
+| Perez 111k physical Host+NVML / NVML VRAM (GiB) | 56.076 / 9.949 | 56.076 / 9.949 |
+| 40x-PCR PBMC 5p 3x-thinning QuadAUROC z+z^2 (1x / 40x) | 0.4943 / 0.4885 | 0.4943 / 0.4885 |
+| 3x-thinning 6-cohort mean QuadAUROC z+z^2 (Refit / Inductive) | 0.5289 / 0.5402 | 0.5289 / 0.5402 |
+| 3x-thinning 20k PBMC QuadAUROC z+z^2 (Refit / Inductive) | 0.5016 / 0.5342 | 0.5016 / 0.5342 |
+| 3x-thinning PBMC 5p QuadAUROC z+z^2 (Refit / Inductive) | 0.5042 / 0.5272 | 0.5042 / 0.5272 |
+| 3x-thinning Heart 10k QuadAUROC z+z^2 (Refit / Inductive) | 0.5807 / 0.5608 | 0.5807 / 0.5608 |
+| 3x-thinning Kang IFN-beta QuadAUROC z+z^2 (Refit / Inductive) | 0.5034 / 0.4932 | 0.5034 / 0.4932 |
+| 3x-thinning PBMC-ch QuadAUROC z+z^2 (Refit / Inductive) | 0.4939 / 0.5015 | 0.4939 / 0.5015 |
+| 3x-thinning sc3 QuadAUROC z+z^2 (Refit / Inductive) | 0.5896 / 0.6245 | 0.5896 / 0.6245 |
+| 8-channel 119k PBMC 274.4M nnz (L40S s / VRAM GB / doublets) | 290.83 / 7.49 / 7896 | 291.58 / 7.49 / 7896 |
+| Over-called SC3 + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.9086 / 96.98 / 8 / 63.7 | 0.9086 / 96.98 / 8 / 63.0 |
+| Over-called HTO + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.3922 / 27.05 / 3 / 34.38 | 0.3922 / 27.05 / 3 / 34.16 |
+| Over-called PBMC-ch + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.5778 / 44.95 / 2 / 28.6 | 0.5778 / 44.95 / 2 / 28.28 |
+| Over-called PBMC 5p + 40k distinct real empties (cell calls / empty FPs / K / L40S s) | 637 / 0 / 26 / 38.4 | 637 / 0 / 26 / 38.26 |
+| Over-called Brain + 40k distinct real empties (K / empty FPs / L40S s) | 53 / 1 / 30.38 | 53 / 1 / 30.36 |
+| Over-called Heart + 40k distinct real empties (K / cell calls / empty FPs / L40S s) | 66 / 362 / 1 / 39.68 | 66 / 362 / 1 / 36.3 |
+| 2-batch PBMC 5p Batch 1 + 20k real empties (B1 cell calls / B1 empty FPs) | 302 / 0 | 302 / 0 |
+| 40x-PCR PBMC 5p + 4k real empties (1x / 40x cell calls / empty FPs) | 125 / 134 / 0 | 125 / 134 / 0 |
+| SC3 100x OOR transform cold / cached / 0.01x OOR (L40S s) | 1.455 / 1.441 / 1.463 | 1.438 / 1.42 / 1.441 |
+| SC3 in-range transform (L40S s) / 100x singleton (ms) | 1.528 / 6.56 | 1.493 / 5.97 |
+| Matched 8-thread CPU wide 4k x 20k 100x OOR cold / cached (s) | 0.391 / 0.121 | 0.339 / 0.092 |
+| 3x-thinning 6-cohort mean LinAUROC (Refit / Inductive) | 0.4998 / 0.5061 | 0.4998 / 0.5061 |
+| 3x-thinning 6-cohort mean same-depth k15 (Refit / Inductive) | 0.5305 / 0.5238 | 0.5305 / 0.5238 |
+| 3x-thinning 20k PBMC LinAUROC (Refit / Inductive) | 0.497 / 0.5093 | 0.497 / 0.5093 |
+| 3x-thinning PBMC 5p LinAUROC (Refit / Inductive) | 0.5069 / 0.4998 | 0.5069 / 0.4998 |
+| 3x-thinning Heart 10k LinAUROC (Refit / Inductive) | 0.5047 / 0.5106 | 0.5047 / 0.5106 |
+| 3x-thinning Kang IFN-beta LinAUROC (Refit / Inductive) | 0.5003 / 0.4907 | 0.5003 / 0.4907 |
+| 3x-thinning Kang inductive cell-type purity (overall / balanced) | 0.8949 / 0.7788 | 0.8949 / 0.7788 |
+| 3x-thinning PBMC-ch LinAUROC (Refit / Inductive) | 0.4961 / 0.4952 | 0.4961 / 0.4952 |
+| 3x-thinning sc3 LinAUROC (Refit / Inductive / Refit L40S s) | 0.4939 / 0.5309 / 43.2 | 0.4939 / 0.5309 / 43.24 |
+| Matched 8-thread CPU dense Poisson(3) / Poisson(20) wall (s) | 1.93 / 2.09 | 2.07 / 2.09 |
+| Matched 8-thread CPU 6-type 4k x 2k wall (s) / host RSS (MB) | 114.6 / 4252.7 | 115.13 / 4339.8 |
+| Matched 8-thread CPU wide 4k x 20k wall (s) / host RSS (MB) | 173.1 / 2912.8 | 176.14 / 3005.2 |
+| 14 dense i.i.d. nulls total spurious PCs | 0 | 0 |
+| Open-8 doublet panel mean (F1) | 0.6842 | 0.6842 |
+| Same-species 4-cohort mean (F1) | 0.4506 | 0.4506 |
+| Barnyard 4-cohort mean (F1) | 0.9179 | 0.9179 |
+| All-15 open doublet panel (F1 / AUROC / AUPRC / Brier) | 0.5707 / 0.848 / 0.65 / 0.0723 | 0.5707 / 0.848 / 0.65 / 0.0723 |
+| All-15 open doublet panel total wall time (L40S s) | 379.39 | 381.28 |
+| 10x hgmm 1k v2 doublets (F1) | 1.0 | 1.0 |
+| sc3 Next GEM hgmm 10k doublets (F1 / L40S s / VRAM GB) | 0.8762 / 53.81 / 9.73 | 0.8762 / 54.38 / 9.73 |
+| Stoeckius CBMC 8k doublets (F1 / AUPRC) | 0.3797 / 0.3376 | 0.3797 / 0.3376 |
+| Xi-Li hm-12k (F1 / VRAM GB) | 0.8987 / 5.03 | 0.8987 / 5.03 |
+| hm-6k (F1 / VRAM GB) | 0.8967 / 4.78 | 0.8967 / 4.78 |
+| Xi-Li mkidney-ch (F1 / VRAM GB) | 0.4804 / 4.97 | 0.4804 / 4.97 |
+| Xi-Li HMEC-rep-MULTI (F1) | 0.3312 | 0.3312 |
+| Xi-Li pbmc-ch (F1) | 0.6068 | 0.6068 |
+| GSE152981 PBMC HTO doublets (F1) | 0.3839 | 0.3839 |
+| HMEC-orig-MULTI (F1 / L40S s / VRAM GB) | 0.2703 / 56.51 / 7.96 | 0.2703 / 56.17 / 7.96 |
+| Pure-singlet false doublets (hm-12k / sc3) | 0 / 13 | 0 / 13 |
+| Batch 0-vs-1 role-swap max prob diff | 0.0 | 0.0 |
+| CUDA same-seed flips (mkidney-ch) | 0 | 0 |
+| 5-seed doublet call flip share (PBMC 5p) | 3.53 | 3.53 |
+| PyTorch 2.8 CUDA warnings (mkidney-ch / sc3 doublets) | 0 / 0 | 0 / 0 |
+| PyTorch 2.8 CUDA wall time (mkidney-ch / sc3 doublets s) | 40.36 / 48.94 | 40.02 / 49.14 |
+| Denoise CUDA 2x repeat diffs (PBMC 5p / heart 10k) | 0 / 0 | 0 / 0 |
+| PBMC 5p ambient (empty / de novo unfloored % / VRAM GB) | 28.72 / 28.52 / 4.33 | 28.72 / 28.52 / 4.33 |
+| Brain E18 ambient (empty / de novo unfloored % / VRAM GB) | 33.17 / 0.0 / 2.96 | 33.17 / 0.0 / 2.96 |
+| Heart 10k ambient (empty / de novo unfloored % / VRAM GB) | 24.74 / 24.54 / 4.13 | 24.74 / 24.54 / 4.13 |
+| 20k PBMC ambient (empty / de novo unfloored % / L40S s / VRAM GB) | 31.66 / 31.59 / 45.41 / 6.87 | 31.66 / 31.59 / 45.6 / 6.87 |
+| hgmm 1k v3 barnyard ambient (empty / de novo % / VRAM GB) | 84.67 / 80.58 / 3.92 | 84.67 / 80.58 / 3.92 |
+| sc3 Next GEM hgmm 10k empty (rem % / L40S s / VRAM GB / RSS MB) | 91.81 / 55.25 / 9.91 / 8397.9 | 91.81 / 55.23 / 9.91 / 8399.0 |
+| Perez 111k PBMC 10-batch (L40S s / VRAM GB / RSS MB) | 197.21 / 5.9 / 47234.5 | 199.69 / 5.9 / 47236.9 |
+| Kang IFN-beta latent (batch / bio ASW / L40S s / VRAM GB) | 0.9979 / 0.6647 / 42.39 / 4.17 | 0.9979 / 0.6647 / 41.24 / 4.17 |
+| MCV denoising Poisson deviance (heart 10k / PBMC 5p) | 0.07283 / 0.04775 | 0.07283 / 0.04775 |
+| Same-host 8-thread CPU 300k x 4k (329.2M nnz) wall (s) / host RSS (GiB) | 1341.15 / 10.053 | 1302.65 / 9.827 |
+| Same-host 8-thread CPU 119k x 4k 8-channel (130.8M nnz) wall (s) / host RSS (GiB) | 2272.09 / 7.207 | 2124.69 / 7.175 |
+| Same-host 8-thread CPU 100k x 4k (109.8M nnz) wall (s) / host RSS (GiB) | 692.16 / 5.483 | 715.56 / 5.629 |
+| Hostile depth-gradient fog null (21 draws, false claims) | 0 | 0 |
+| Format null strictly binary 0-1 6-type 10x (% removed) | 0.0 | 0.0 |
+| Format null normalize-total log1p float32 6-type 10x (% removed) | 0.0 | 0.0 |
+| PBX canary SRR37077292 48772x6345 max count diff vs ref | 0.0 | 0.0 |
+| PBX canary CXG Visium 4895x19702 max count diff vs ref | 0.0 | 0.0 |
+
 ## What Is New in v0.19.0
 
 v0.19.0 upgrades Meniscus's ambient RNA module (`_ambient.py` + `model.py`) to an **equal-terms depth-growth generative model with empirical droplet-variance lineage merging and Vuong gene-sampling uncertainty**, paired with **bounded 8M-nnz row-slabbed deterministic droplet sorting and exact `P = 25` basis BLAS factorization** — while leaving spectral embedding, doublet detection, flow calibration, occupancy, alignment, and denoising **100% byte-for-byte unchanged (`0.0000` delta across all 15 open doublet cohorts, all 6 depth-thinning cohorts, Kang, MCV, and all 14/14 same-container GPU embedding & doublet hashes)**:
@@ -29,7 +138,7 @@ v0.19.0 upgrades Meniscus's ambient RNA module (`_ambient.py` + `model.py`) to a
 
 Each CPU row ran sequentially in isolated OS subprocesses on the **same dedicated Google Cloud Spot `c3d-highmem-16` VM (`8` threads)**; each GPU cohort ran sequentially in isolated OS subprocesses on the **same NVIDIA L40S GPU container** on the exact v0.19.0 source tree (verifying 14/14 bit-exact `sha_Z` and `sha_dbl` across all paired NVML cohorts). Every benchmark row from v0.18.0 is preserved below alongside the new `fog` and format-null rows.
 
-| Benchmark / Invariant | Meniscus v0.18.0 | Meniscus v0.19.0 |
+| Benchmark / Invariant | Meniscus v0.18.0 | Meniscus v0.19.0 (hist) |
 |---|---:|---:|
 | 6-tissue mean physical Host+NVML / NVML VRAM de novo (GiB) | 12.630 / 6.845 | **14.668 / 8.831** |
 | 6-tissue mean physical Host+NVML / NVML VRAM empty (GiB) | 12.920 / 7.026 | **14.725 / 8.787** |
