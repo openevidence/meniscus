@@ -238,34 +238,47 @@ def _dedup_names(names: list[str]) -> list[str]:
     return out
 
 
-def _validate_category_codes(codes: np.ndarray, categories: list[Any], name: str, *, allow_neg1: bool = False) -> np.ndarray:
-    codes_i = np.asarray(codes, dtype=np.int64)
-    n_cat = len(categories)
-    lo = -1 if allow_neg1 else 0
-    if codes_i.size > 0 and (int(codes_i.min()) < lo or int(codes_i.max()) >= n_cat):
-        raise PbxError(
-            f"Category block {name!r} has out-of-range code [{int(codes_i.min())}, {int(codes_i.max())}] for {n_cat} categories"
-        )
-    return codes_i
+def _validate_categories_list(categories: Any, name: str) -> list[str]:
+    if not isinstance(categories, list) or not all(isinstance(x, str) for x in categories):
+        raise PbxError(f"Block {name!r} 'categories' must be a list of strings")
+    if len(set(categories)) != len(categories):
+        raise PbxError(f"Block {name!r} 'categories' contains duplicate category labels")
+    return list(categories)
 
 
-def _decode_category_array(codes: np.ndarray, categories: list[Any], name: str) -> np.ndarray:
-    codes_i = _validate_category_codes(codes, categories, name, allow_neg1=False)
-    return np.asarray(categories, dtype=object)[codes_i]
+def _decode_category_array(codes: Any, categories: Any, name: str) -> np.ndarray:
+    cats = _validate_categories_list(categories, name)
+    c = np.asarray(codes)
+    if c.ndim != 1:
+        raise PbxError(f"Block {name!r} categorical codes must be 1-D, got {c.ndim}-D")
+    if not np.issubdtype(c.dtype, np.integer):
+        raise PbxError(f"Block {name!r} categorical codes must be integer, got {c.dtype}")
+    if c.size > 0 and (int(c.min()) < -1 or int(c.max()) >= len(cats)):
+        raise PbxError(f"Block {name!r} categorical code out of range [-1, {len(cats) - 1}]")
+    return np.array([cats[int(i)] if int(i) >= 0 else "" for i in c.ravel()], dtype=object)
 
 
-def _decode_categorical_codes(codes: np.ndarray, categories: list[Any], name: str):
+def _decode_categorical_codes(codes: Any, categories: Any, name: str) -> Any:
     import pandas as pd
 
-    codes_i = _validate_category_codes(codes, categories, name, allow_neg1=True)
-    return pd.Categorical.from_codes(codes_i, categories)
-
+    cats = _validate_categories_list(categories, name)
+    c = np.asarray(codes)
+    if c.ndim != 1:
+        raise PbxError(f"Block {name!r} categorical codes must be 1-D, got {c.ndim}-D")
+    if not np.issubdtype(c.dtype, np.integer):
+        raise PbxError(f"Block {name!r} categorical codes must be integer, got {c.dtype}")
+    if c.size > 0 and (int(c.min()) < -1 or int(c.max()) >= len(cats)):
+        raise PbxError(f"Block {name!r} categorical code out of range [-1, {len(cats) - 1}]")
+    try:
+        return pd.Categorical.from_codes(c.astype(np.int64, copy=False), categories=cats)
+    except (ValueError, TypeError) as exc:
+        raise PbxError(f"Block {name!r} invalid categorical codes: {exc}") from exc
 
 def _strip_held_back_anndata(adata: Any) -> None:
     """Strip all held-back legacy and rheon_* fields from obs, obsm, and uns['pbx']/uns['panbiota']."""
     drop_obs = [c for c in list(adata.obs.columns) if _is_held_back_name(c)]
     if drop_obs:
-        adata.obs.drop(columns=drop_obs, inplace=True)
+        adata.obs = adata.obs.drop(columns=drop_obs)
     if "X_meniscus" in adata.obsm:
         if "X_latent" not in adata.obsm:
             adata.obsm["X_latent"] = adata.obsm["X_meniscus"]
@@ -686,6 +699,9 @@ class PbxReader:
                 continue
             b = self.blocks[f"cell/{col}"]
             arr = self._read_first_array(b["name"])
+            arr_len = len(arr) if isinstance(arr, list) else (int(arr.shape[0]) if hasattr(arr, "shape") and arr.ndim >= 1 else -1)
+            if arr_len != self.n_cells:
+                raise PbxError(f"Block {b['name']!r} length {arr_len} != n_cells {self.n_cells}")
             if "categories" in b:
                 obs[col] = _decode_category_array(arr, b["categories"], b["name"])
             elif isinstance(arr, np.ndarray) and arr.ndim > 1:
@@ -755,6 +771,9 @@ class PbxReader:
                 continue
             b = self.blocks[f"cell/{col}"]
             arr = self._read_first_array(b["name"])
+            arr_len = len(arr) if isinstance(arr, list) else (int(arr.shape[0]) if hasattr(arr, "shape") and arr.ndim >= 1 else -1)
+            if arr_len != self.n_cells:
+                raise PbxError(f"Block {b['name']!r} length {arr_len} != n_cells {self.n_cells}")
             if "categories" in b:
                 obs[col] = _decode_categorical_codes(arr, b["categories"], b["name"])
             elif isinstance(arr, np.ndarray) and arr.ndim > 1:

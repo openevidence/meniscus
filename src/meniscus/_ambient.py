@@ -2281,8 +2281,8 @@ def remove_ambient_rna(
             chance[s] = fit["chance"]
             if float(fit["level"].sum()) > 0:
                 profile[s] = (fit["level"] / fit["level"].sum()).float()
-            soup_molecules[a:b] = fit["soup"].float()
-            endo_molecules[a:b] = (depth - soup_molecules[a:b]).clamp(min=0).float()
+            soup_molecules[a:b] = torch.where(depth > 0, fit["soup"], torch.zeros_like(fit["soup"])).float()
+            endo_molecules[a:b] = (depth - soup_molecules[a:b].double()).clamp(min=0.0).float()
         for r0, r1, row, gene, x in mat.iter_row_range(a, b):
             kept = x.clone()
             for i in range(0, row.numel() * (fit is not None), CHUNK):
@@ -2308,9 +2308,16 @@ def remove_ambient_rna(
         clean = output.finish()
     elif materialize_clean:
         clean = sp.vstack(parts, format="csr") if parts else sp.csr_matrix((N, G_full), dtype=np.float32)
+    tot64 = soup_molecules.double() + endo_molecules.double()
+    est_share = torch.where(
+        tot64 > 0.0,
+        (soup_molecules.double() / tot64.clamp(min=1.0)).clamp(0.0, 1.0),
+        torch.zeros_like(tot64),
+    ).float()
     return {
         "X_clean": clean,
         "ambient_fraction": removed_share,
+        "estimated_ambient_fraction": est_share,
         "a": soup_molecules,
         "s": endo_molecules,
         "p_amb": profile,
@@ -2401,6 +2408,8 @@ def decontaminate_ambient_spike_slab(
         materialize_clean=materialize_clean,
     )
     res["ambient_fraction"] = res["ambient_fraction"][inv_t]
+    if "estimated_ambient_fraction" in res:
+        res["estimated_ambient_fraction"] = res["estimated_ambient_fraction"][inv_t]
     res["a"] = res["a"][inv_t]
     res["s"] = res["s"][inv_t]
     if res["X_clean"] is not None:

@@ -177,18 +177,160 @@ def _warn_if_non_integer(sample_vals: np.ndarray) -> None:
         )
 
 
-def _to_clean_csr(X: Any, check_non_int: bool = False) -> sp.csr_matrix:
+def _u32_to_dyadic(k: int) -> int:
+    e, f = divmod(int(k), 1 << 23)
+    return f if not e else ((1 << 23) + f) << (e - 1)
+
+
+def _near_div_even(a: int, t: int) -> int:
+    q, r = divmod(a, t)
+    return q + int(2 * r > t or (2 * r == t and q % 2 == 1))
+
+
+def _check_f32_quantum(b: list[int], p: list[int], h: int, ulp0: int) -> tuple[bool, list[int]]:
+    """Verify exact IEEE-754 binary32 rounding-interval intersection for an identifiable quantum h."""
+    # Exact binary32 identifiability guard: reject ULP-scale collisions where consecutive floats
+    # trivially divide every larger float (e.g., 1-ULP birthday collisions in fractional EM counts).
+    if h <= 8 * ulp0 or p[0] > h * (1 << 16) or p[-1] > h * (1 << 20):
+        return False, []
+    m = [_near_div_even(y, h) for y in p]
+    a, c, d = 0, 1, 1
+    b1: int | None = None
+    left = right = True
+    for k, y, t in zip(b, p, m):
+        if k <= 0 or t < 1:
+            return False, []
+        even = (k % 2 == 0)
+        lo = y + _u32_to_dyadic(k - 1)
+        hi = y + _u32_to_dyadic(k + 1)
+        ch = lo * c - a * t
+        if ch > 0:
+            a, c, left = lo, t, even
+        elif ch == 0:
+            left = left and even
+        ch = (hi * d - b1 * t) if b1 is not None else -1
+        if ch < 0:
+            b1, d, right = hi, t, even
+        elif ch == 0:
+            right = right and even
+    assert b1 is not None
+    delta = b1 * c - a * d
+    return (delta > 0) or (delta == 0 and left and right), m
+
+
+def _certify_f32_row_bits(bits_u32: np.ndarray) -> tuple[bool, list[int]]:
+    """Exact zero-tolerance IEEE-754 binary32 rounding-interval intersection for a linear-scaled integer row.
+
+    Candidates are derived strictly from the low-count regime (``p[0]``, low-count gaps with
+    ``p[j] <= 8 * p[0]``, and small exact divisors ``p[0] // d`` for ``d in (2, 3, 4)``) and tested
+    in descending order of ``h`` under IEEE-754 identifiability bounds, preventing both 1-ULP dyadic
+    false positives on fractional-EM matrices and high-count ULP drift on deep Smart-seq cells.
+    """
+    b = [int(x) for x in bits_u32.tolist()]
+    if b[0] <= 0:
+        return False, []
+    p = [_u32_to_dyadic(k) for k in b]
+    p0 = p[0]
+    ulp0 = p0 - _u32_to_dyadic(b[0] - 1)
+    cands: set[int] = {p0}
+    hi_small = 8 * p0
+    for prev, cur in zip(p, p[1:]):
+        if cur > hi_small:
+            break
+        diff = cur - prev
+        if diff > 8 * ulp0:
+            cands.add(diff)
+    for div in (2, 3, 4):
+        hd = p0 // div
+        if hd > 8 * ulp0:
+            cands.add(hd)
+    for h in sorted(cands, reverse=True):
+        ok, mults = _check_f32_quantum(b, p, h, ulp0)
+        if ok:
+            return True, mults
+    return False, []
+
+
+def _recover_linear_f32_counts(X: sp.csr_matrix) -> tuple[sp.csr_matrix, bool]:
+    """Invert exact per-cell binary32 linear scaling (e.g. unlogged normalize_total) back to integer counts.
+
+    Triggers strictly when the matrix contains non-integer float32 values AND 100% of rows with >= 2
+    distinct positive values certify under IEEE-754 identifiable binary32 rounding intervals. Leaves
+    raw integer counts, log1p matrices, binary 0/1 matrices, and fractional EM counts untouched.
+    """
+    if X.nnz == 0 or not np.issubdtype(X.dtype, np.floating):
+        return X, False
+    d32 = X.data.astype(np.float32, copy=False)
+    if np.array_equal(d32, np.rint(d32)):
+        return X, False
+    if X.dtype != np.float32 and not np.array_equal(X.data, d32.astype(X.dtype)):
+        return X, False
+    indptr = X.indptr
+    u32 = d32.view(np.uint32)
+    n_rows = X.shape[0]
+    n_multi = 0
+    row_maps: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for i in range(n_rows):
+        a, b = int(indptr[i]), int(indptr[i + 1])
+        if b <= a:
+            continue
+        lv = np.unique(u32[a:b])
+        if lv.size < 2:
+            continue
+        n_multi += 1
+        ok, mults = _certify_f32_row_bits(lv)
+        if not ok:
+            return X, False
+        row_maps[i] = (lv, np.asarray(mults, dtype=np.float32))
+    if n_multi == 0:
+        return X, False
+    out_data = np.ones(X.nnz, dtype=np.float32)
+    row_scale = np.ones(n_rows, dtype=np.float32)
+    for i in range(n_rows):
+        a, b = int(indptr[i]), int(indptr[i + 1])
+        if b <= a:
+            continue
+        if i in row_maps:
+            lv, mults = row_maps[i]
+            m_row = mults[np.searchsorted(lv, u32[a:b])]
+            out_data[a:b] = m_row
+            row_scale[i] = float(d32[a:b].astype(np.float64).sum() / max(float(m_row.astype(np.float64).sum()), 1.0))
+        else:
+            row_scale[i] = float(d32[a])
+    X_rec = sp.csr_matrix((out_data, X.indices.copy(), X.indptr.copy()), shape=X.shape)
+    X_rec._meniscus_linear_row_scale = row_scale  # exact per-row scale to restore caller units on output
+    return X_rec, True
+
+
+def _maybe_recover_or_warn_counts(X_csr: sp.csr_matrix, *, warn: bool = True) -> sp.csr_matrix:
+    """Recover exact integer counts from float32 linear normalization (e.g. unlogged normalize_total), else warn."""
+    X_rec, recovered = _recover_linear_f32_counts(X_csr)
+    if recovered:
+        if warn:
+            warnings.warn(
+                "Input contains non-integer float32 values matching exact per-cell linear normalization "
+                "(e.g. unlogged normalize_total); recovered exact integer molecule counts via binary32 rounding intervals.",
+                UserWarning,
+                stacklevel=4,
+            )
+        return X_rec
+    if warn:
+        _warn_if_non_integer(X_csr.data)
+    return X_csr
+
+
+def _to_clean_csr(X: Any, check_non_int: bool = False, *, recover_linear: bool = True) -> sp.csr_matrix:
     """Convert in-memory matrix to clean float32 CSR without redundant full copies when already clean."""
     if sp.issparse(X):
         if sp.isspmatrix_csr(X) and X.dtype == np.float32 and X.has_canonical_format:
             validate_sparse_data(X.data)
-            if check_non_int:
-                _warn_if_non_integer(X.data)
-            if X.nnz > 0 and float(X.data.min()) == 0.0:
-                X_csr = X.copy()
-                X_csr.eliminate_zeros()
-                return X_csr
-            return X
+            X_out = X
+            if X_out.nnz > 0 and float(X_out.data.min()) == 0.0:
+                X_out = X_out.copy()
+                X_out.eliminate_zeros()
+            if check_non_int or recover_linear:
+                X_out = _maybe_recover_or_warn_counts(X_out, warn=check_non_int)
+            return X_out
         X_csr = X.tocsr().astype(np.float32, copy=True)
         X_csr.sum_duplicates()
     else:
@@ -196,16 +338,37 @@ def _to_clean_csr(X: Any, check_non_int: bool = False) -> sp.csr_matrix:
         validate_sparse_data(arr)
         X_csr = sp.csr_matrix(arr)
     validate_sparse_data(X_csr.data)
-    if check_non_int:
-        _warn_if_non_integer(X_csr.data)
     X_csr.eliminate_zeros()
+    if check_non_int or recover_linear:
+        X_csr = _maybe_recover_or_warn_counts(X_csr, warn=check_non_int)
     return X_csr
-
 
 _NON_REAL_OBS_TYPES = (
     bool, np.bool_, complex, np.complexfloating,
     datetime.date, datetime.timedelta, np.datetime64, np.timedelta64,
 )
+
+
+def _backed_maybe_recover_linear(X_in: Any, *, warn: bool = False) -> tuple[Any, bool]:
+    """If a backed matrix passes binary32 linear-quantum certification on its leading slice, recover full CSR."""
+    n_tot = int(X_in.shape[0])
+    if n_tot == 0:
+        return X_in, False
+    probe = _to_clean_csr(X_in[: min(n_tot, 256)], check_non_int=False, recover_linear=False)
+    _, ok_probe = _recover_linear_f32_counts(probe)
+    if not ok_probe:
+        return X_in, False
+    full_csr = _backed_to_clean_csr(X_in)
+    if getattr(full_csr, "_meniscus_linear_row_scale", None) is not None:
+        if warn:
+            warnings.warn(
+                "Input contains non-integer float32 values matching exact per-cell linear normalization "
+                "(e.g. unlogged normalize_total); recovered exact integer molecule counts via binary32 rounding intervals.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return full_csr, True
+    return X_in, False
 
 
 def _backed_to_clean_csr(X: Any, chunk_rows: int = 32_768) -> sp.csr_matrix:
@@ -222,8 +385,9 @@ def _backed_to_clean_csr(X: Any, chunk_rows: int = 32_768) -> sp.csr_matrix:
         and x_dt != np.float32
     )
     src = X.astype(np.float32) if use_h5_cast else X
-    chunks = [_to_clean_csr(src[s0 : min(n_rows, s0 + chunk_rows)]) for s0 in range(0, n_rows, chunk_rows)]
-    return chunks[0] if len(chunks) == 1 else sp.vstack(chunks, format="csr")
+    chunks = [_to_clean_csr(src[s0 : min(n_rows, s0 + chunk_rows)], recover_linear=False) for s0 in range(0, n_rows, chunk_rows)]
+    out = chunks[0] if len(chunks) == 1 else sp.vstack(chunks, format="csr")
+    return _maybe_recover_or_warn_counts(out, warn=False)
 
 
 def _extract_real_1d_obs(col: Any, n_obs: int) -> np.ndarray | None:
@@ -506,6 +670,7 @@ class Meniscus:
         self.sample_key_: str | None = None
         self.has_latent_structure_: bool = False
         self.ambient_fraction_: np.ndarray | None = None
+        self.estimated_ambient_fraction_: np.ndarray | None = None
         self._fit_csr_fp_: str | None = None
         self._fit_clean_fp_: str | None = None
 
@@ -594,8 +759,9 @@ class Meniscus:
             adata = data.copy() if (copy and not is_backed) else data
             X_raw_in = adata.layers[layer] if layer is not None else adata.X
             if is_backed or _is_backed_matrix(X_raw_in):
-                is_backed = True
-                X_src = X_raw_in
+                X_maybe, bk_rec = _backed_maybe_recover_linear(X_raw_in, warn=True)
+                is_backed = not bk_rec
+                X_src = X_maybe
                 N_full, G_full = int(X_src.shape[0]), int(X_src.shape[1])
             else:
                 X_src = _to_clean_csr(X_raw_in, check_non_int=True)
@@ -623,8 +789,9 @@ class Meniscus:
         else:
             adata = None
             if _is_backed_matrix(data):
-                is_backed = True
-                X_src = data
+                X_maybe, bk_rec = _backed_maybe_recover_linear(data, warn=True)
+                is_backed = not bk_rec
+                X_src = X_maybe
                 N_full, G_full = int(X_src.shape[0]), int(X_src.shape[1])
             else:
                 X_src = _to_clean_csr(data, check_non_int=True)
@@ -653,7 +820,7 @@ class Meniscus:
             bk_all1 = True
             for s0 in range(0, N_full, 32_768):
                 e0 = min(N_full, s0 + 32_768)
-                sub = _to_clean_csr(X_src if (s0 == 0 and e0 == N_full and sp.issparse(X_src)) else X_src[s0:e0], check_non_int=False)
+                sub = _to_clean_csr(X_src if (s0 == 0 and e0 == N_full and sp.issparse(X_src)) else X_src[s0:e0], check_non_int=False, recover_linear=False)
                 nz_bk = sub.data[sub.data > 0.0]
                 if nz_bk.size > 0:
                     bk_nz += int(nz_bk.size)
@@ -696,6 +863,8 @@ class Meniscus:
         B = int(batch_idx_np.max()) + 1
         S = int(sample_idx_np.max()) + 1
         empties: np.ndarray | None = None
+        ep_arr = None
+        summary = None
         if empty_profile is not None:
             ep_arr = np.asarray(empty_profile, dtype=np.float64)
             if not np.all(np.isfinite(ep_arr)) or float(ep_arr.min()) < 0.0:
@@ -860,6 +1029,7 @@ class Meniscus:
                 amb = {
                     "X_clean": X_clean_raw,
                     "ambient_fraction": torch.zeros(N_full, dtype=torch.float32, device=device),
+                    "estimated_ambient_fraction": torch.zeros(N_full, dtype=torch.float32, device=device),
                     "p_amb": torch.zeros((S, G_act), dtype=torch.float32, device=device),
                     "M_lin": 1,
                 }
@@ -938,14 +1108,20 @@ class Meniscus:
             doublet_prob = doublet_prob[inv_t]
             dbl_log_bf = dbl["log_bf"][inv_t]
             rho_i = amb["ambient_fraction"][inv_t].detach().cpu().numpy().astype(np.float32)
+            est_rho_i = amb.get("estimated_ambient_fraction", amb["ambient_fraction"])[inv_t].detach().cpu().numpy().astype(np.float32)
             occ_w_out = occ_w_np[s_inv_order].astype(np.float32)
             X_clean = amb["X_clean"][s_inv_order].tocsr() if amb["X_clean"] is not None else None
         else:
             Z_final = Z_final_ord
             dbl_log_bf = dbl["log_bf"]
             rho_i = amb["ambient_fraction"].detach().cpu().numpy().astype(np.float32)
+            est_rho_i = amb.get("estimated_ambient_fraction", amb["ambient_fraction"]).detach().cpu().numpy().astype(np.float32)
             occ_w_out = occ_w_np.astype(np.float32)
             X_clean = amb["X_clean"]
+        _lin_sc = getattr(X_src, "_meniscus_linear_row_scale", None)
+        if _lin_sc is not None and X_clean is not None and sp.isspmatrix_csr(X_clean) and X_clean.nnz > 0:
+            X_clean = X_clean.copy()
+            X_clean.data = (X_clean.data * np.repeat(_lin_sc, np.diff(X_clean.indptr))).astype(np.float32)
 
         if X_clean is not None:
             X_clean.eliminate_zeros()
@@ -975,6 +1151,7 @@ class Meniscus:
         self.theta_g_ = theta_g.detach()
         self.theta_full_ = theta_full
         self.ambient_fraction_ = rho_i
+        self.estimated_ambient_fraction_ = est_rho_i
         self._fit_csr_fp_ = (
             _fingerprint_from_row_vecs(N_full, G_full, bk_nz, cell_totals, bk_row_colw)
             if is_backed
@@ -1124,6 +1301,7 @@ class Meniscus:
             if X_clean is not None:
                 adata.layers["meniscus_clean"] = X_clean
             adata.obs["meniscus_ambient_fraction"] = rho_i
+            adata.obs["meniscus_estimated_ambient_fraction"] = est_rho_i
             adata.obs["meniscus_occupancy"] = occ_w_out
             adata.obs["meniscus_doublet_prob"] = dbl_prob_np
             adata.obs["meniscus_predicted_doublet"] = pred_dbl_np
@@ -1157,6 +1335,7 @@ class Meniscus:
             "Z": Z_np,
             "X_clean": X_clean,
             "ambient_fraction": rho_i,
+            "estimated_ambient_fraction": est_rho_i,
             "occupancy_weights": occ_w_out,
             "doublet_prob": dbl_prob_np,
             "predicted_doublet": pred_dbl_np,
@@ -1235,10 +1414,10 @@ class Meniscus:
             is_backed = bool(getattr(data_new, "isbacked", False))
             adata_q = data_new.copy() if (copy and not is_backed) else data_new
             X_in = adata_q.layers[layer] if layer is not None else adata_q.X
-            X_src = X_in if (is_backed or _is_backed_matrix(X_in)) else _to_clean_csr(X_in)
+            X_src = (_backed_maybe_recover_linear(X_in, warn=False)[0] if (is_backed or _is_backed_matrix(X_in)) else _to_clean_csr(X_in))
         else:
             adata_q = None
-            X_src = data_new if _is_backed_matrix(data_new) else _to_clean_csr(data_new)
+            X_src = (_backed_maybe_recover_linear(data_new, warn=False)[0] if _is_backed_matrix(data_new) else _to_clean_csr(data_new))
 
         if int(X_src.shape[1]) != self.n_vars_full_:
             raise ValueError(
@@ -1763,15 +1942,15 @@ class Meniscus:
         X_csr, Z_use, b_np, phi_use, gene_indices, csr_fp, data_coerced = self._resolve_denoise_inputs(
             data, layer, batch_key, batch_idx, Z, genes, sample_key=sample_key, sample_idx=sample_idx
         )
+        _lin_sc = getattr(X_csr, "_meniscus_linear_row_scale", None)
         if Z_use.shape[1] == 0:
             # Structureless fit (K_raw == 0): exact rank-1 pool prediction L_i * p_glob_g.
             L_row = np.asarray(X_csr.sum(axis=1), dtype=np.float64).ravel()
+            if _lin_sc is not None:
+                L_row = L_row * _lin_sc.astype(np.float64)
             p_full = np.zeros(self.n_vars_full_, dtype=np.float64)
             p_full[self.active_genes_] = self.spec_state_["p_glob"].detach().cpu().numpy().astype(np.float64)
-            if gene_indices is not None:
-                p_sub = p_full[gene_indices]
-            else:
-                p_sub = p_full
+            p_sub = p_full[gene_indices] if gene_indices is not None else p_full
             mu_out = (L_row[:, None] * p_sub[None, :]).astype(np.float32)
             if return_sparse_operator:
                 N_d = X_csr.shape[0]
@@ -1779,7 +1958,7 @@ class Meniscus:
             return mu_out
         amb_use = self._resolve_denoise_ambient_fraction(data_coerced, X_csr, Z, csr_fp=csr_fp)
         with _cuda_deterministic_scope(self.device):
-            return denoise_adaptive_manifold_eb(
+            den_out = denoise_adaptive_manifold_eb(
                 X_csr,
                 Z_use,
                 self.theta_full_,
@@ -1791,6 +1970,12 @@ class Meniscus:
                 chunk_rows=chunk_rows,
                 ambient_fraction=amb_use,
             )
+        if _lin_sc is not None:
+            if return_sparse_operator:
+                K_op, L_op = den_out
+                return K_op, (L_op * _lin_sc).astype(np.float32)
+            return (den_out * _lin_sc[:, None]).astype(np.float32)
+        return den_out
 
     def denoise_iter(
         self,
@@ -1814,8 +1999,11 @@ class Meniscus:
         X_csr, Z_use, b_np, phi_use, gene_indices, csr_fp, data_coerced = self._resolve_denoise_inputs(
             data, layer, batch_key, batch_idx, Z, genes, sample_key=sample_key, sample_idx=sample_idx
         )
+        _lin_sc = getattr(X_csr, "_meniscus_linear_row_scale", None)
         if Z_use.shape[1] == 0:
             L_row = np.asarray(X_csr.sum(axis=1), dtype=np.float64).ravel()
+            if _lin_sc is not None:
+                L_row = L_row * _lin_sc.astype(np.float64)
             p_full = np.zeros(self.n_vars_full_, dtype=np.float64)
             p_full[self.active_genes_] = self.spec_state_["p_glob"].detach().cpu().numpy().astype(np.float64)
             p_sub = p_full[gene_indices] if gene_indices is not None else p_full
@@ -1833,7 +2021,7 @@ class Meniscus:
                     yield r0, r1, (L_row[r0:r1, None] * p_sub[None, :]).astype(np.float32)
             return _gen_c()
         amb_use = self._resolve_denoise_ambient_fraction(data_coerced, X_csr, Z, csr_fp=csr_fp)
-        return denoise_adaptive_manifold_eb_iter(
+        base_it = denoise_adaptive_manifold_eb_iter(
             X_csr,
             Z_use,
             self.theta_full_,
@@ -1845,6 +2033,15 @@ class Meniscus:
             axis=axis,
             ambient_fraction=amb_use,
         )
+        if _lin_sc is None:
+            return base_it
+        def _scaled_it():
+            for s0, e0, blk in base_it:
+                if axis == "genes":
+                    yield s0, e0, (blk * _lin_sc[:, None]).astype(np.float32)
+                else:
+                    yield s0, e0, (blk * _lin_sc[s0:e0, None]).astype(np.float32)
+        return _scaled_it()
 
     def save(self, path: str | pathlib.Path) -> pathlib.Path:
         """Save fitted Meniscus reference state to a portable, device-agnostic .npz archive (no pickle)."""

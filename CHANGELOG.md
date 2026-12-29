@@ -2,6 +2,21 @@
 
 All notable changes to Meniscus (`meniscus-sc`), in reverse chronological order.
 
+## [0.21.0] - 2026-12-29
+
+### Added
+- Exposed `adata.obs["meniscus_estimated_ambient_fraction"]` (dict key `"estimated_ambient_fraction"`, model-expected soup share `a / (a + s)` computed in `float64` with exact `0.0` on zero-UMI barcodes) alongside backward-compatible `adata.obs["meniscus_ambient_fraction"]` (conservatively removed count share).
+- Added identifiable zero-tolerance IEEE-754 binary32 rounding-interval linear-quantum recovery in `src/meniscus/model.py` symmetrically across `fit_transform()`, `transform()`, `denoise()`, `denoise_iter()`, and backed `.h5ad` inputs: automatically inverts exact per-cell float32 linear normalization (e.g., unlogged `normalize_total`, cutting depth-heterogeneity null spurious `K*` from `4 -> 0` and preserving `0.0` self-`transform()` drift, `>= 0.99` denoised correlation, and exact caller output units) while rejecting 1-ULP fractional-EM collisions, `log1p`, raw integer, and `40x`-PCR matrices cleanly.
+
+### Fixed
+- Replaced the uncentered float32 quadratic Vandermonde basis in `src/meniscus/_doublet.py` (`_fit_depth_richness_quad` / `_eval_depth_richness_residual`, openevidence/meniscus#25) with a centered, scaled `float64` basis applied consistently to both observed and synthetic doublets, cutting deep-UMI condition numbers from `29510.38` to `2.79` (`10,577x` tighter) and lifting all-15 mean F1 (`0.5692 -> 0.5699`), all-15 mean AUPRC (`0.6481 -> 0.6482`), and Brain E18 `em` ambient (`33.17% -> 33.63%`).
+- Unblocked positive near-integer fractional EM / UMI-collision-corrected count matrices (`alevin-fry`, `STARsolo EM`, Panbiota SRA matrices) in `src/meniscus/_occupancy.py` while strictly rejecting `log1p`, binary `0/1`, TF-IDF, and FPKM continuous non-count matrices (`0.0%` false empties).
+- Eliminated pandas 3.1 `Pandas4Warning` on `DataFrame.drop(inplace=True)` in `src/meniscus/_pbx.py`, enforced 1-D categorical validation and wrapped corrupt category/length descriptors cleanly into `PbxError`, and removed an unused test helper in `tests/test_pbx.py`.
+
+### Verification
+- **Tests:** `266 / 266` passed on both PyTorch `2.16.0+cpu` and `2.8.0+cpu` (including `tests/test_v021_fixes.py` & `tests/test_pbx.py` under `-W error::FutureWarning`), Foundry Tier-1 CPU & CUDA passed (`0` failures, `role_swap = 0`), and `fail-on-v0.20.0` failed strictly via `AssertionError` (`4 / 4`).
+- **Benchmarks & Nulls (`194`-metric superset):** All 5 null classes clean (`fog 0/21`, `binary 0/1 0.0%`, `log1p 0.0%`, `unlogged normalize_total K* 4 -> 0`, `pbmc_5p` column-shuffle drift `4.3x` tighter at `0.000204%`), `0.0` diff on real `SRR37077292.pbx` & `CXG_24DBD26D.pbx`, `0` new open statistical cliffs (`3` unchanged), `HMEC-orig` combined NVML dropped `22.017 -> 19.909 GiB`, and same-host 8-thread CPU (`c3d-highmem-60`) verified across all 7 cohorts.
+
 ## [0.20.0] - 2026-12-29
 
 ### Added

@@ -209,10 +209,13 @@ def _estimate_range_occupancy(
     if n < 30 or G < 2:
         return np.ones(n, dtype=np.float64), -math.inf
 
-    # Pass 1: verify non-negative integer counts, compute exact count GCD (PCR-scale invariance), row totals d, gene totals Y
+    # Pass 1: verify non-negative molecule counts (integer or near-integer fractional EM / UMI-collision counts),
+    # compute exact count GCD (PCR-scale invariance), row totals d, and gene totals Y
     d_t = torch.zeros(n, dtype=torch.float64, device=device)
     Y_t = torch.zeros(G, dtype=torch.float64, device=device)
     n_nonint = 0
+    n_near_int = 0
+    n_gt1 = 0
     n_nnz = 0
     g_gcd = 0
     for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
@@ -221,11 +224,13 @@ def _estimate_range_occupancy(
         n_nnz += int(vl.numel())
         if not bool(torch.isfinite(vl).all().item()) or float(vl.min().item()) < 0.0:
             return np.ones(n, dtype=np.float64), -math.inf
-        n_nonint += int((vl != vl.round()).sum().item())
-        if n_nonint > 0 and n_nonint / max(n_nnz, 1) > 1e-4:
-            return np.ones(n, dtype=np.float64), -math.inf
-        if g_gcd != 1:
-            vi_np = vl.detach().round().to(torch.int64).cpu().numpy()
+        vr = vl.round()
+        diff_r = (vl - vr).abs()
+        n_nonint += int((diff_r > 0.0).sum().item())
+        n_near_int += int(((vr >= 1.0) & (diff_r <= 0.05)).sum().item())
+        n_gt1 += int((vl > 1.5).sum().item())
+        if n_nonint == 0 and g_gcd != 1:
+            vi_np = vr.detach().to(torch.int64).cpu().numpy()
             pos = vi_np[vi_np > 0]
             if pos.size > 0:
                 g_cur = int(np.gcd.reduce(pos))
@@ -234,7 +239,10 @@ def _estimate_range_occupancy(
         d_t[r0 - st : r1 - st].index_add_(0, rl.long(), v64)
         Y_t.index_add_(0, cl.long(), v64)
 
-    if n_nnz == 0 or (n_nonint / max(n_nnz, 1)) > 1e-4:
+    if n_nnz == 0 or n_gt1 == 0:
+        return np.ones(n, dtype=np.float64), -math.inf
+    # Reject log-transformed / smooth continuous non-count matrices where entries are not molecule-quantized
+    if n_nonint > 0 and (n_near_int / float(n_nnz)) < 0.5:
         return np.ones(n, dtype=np.float64), -math.inf
     inv_scale = (1.0 / float(g_gcd)) if (n_nonint == 0 and g_gcd > 1) else 1.0
     if inv_scale != 1.0:
@@ -257,7 +265,7 @@ def _estimate_range_occupancy(
             continue
         v64 = vl.double() * inv_scale
         c_idx = cl.long()
-        w_e = v64 * (v64 - 1.0 + P[c_idx]) / d_safe[r0 - st + rl.long()]
+        w_e = v64 * (v64 - 1.0 + P[c_idx]).clamp_min(0.0) / d_safe[r0 - st + rl.long()]
         J_t.index_add_(0, c_idx, w_e)
     r_t = torch.where(Y_t > 0.0, J_t / Y_t.clamp_min(1.0), P)
     h_t = torch.where(P < 1.0, (r_t - P) / (1.0 - P).clamp_min(1e-30), torch.zeros_like(P)).clamp(0.0, 1.0 - 1e-9)

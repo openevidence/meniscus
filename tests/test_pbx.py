@@ -626,19 +626,6 @@ def test_pbx_portal_stale_samek_x_meniscus_denoise_and_load_counts_false(tmp_pat
 
     import types
     calls = []
-    class _FakePbxFile:
-        def __init__(self, path_s):
-            calls.append(path_s)
-            self._a = read_pbx(Path(path_s), as_anndata=True)
-            self.n_cells, self.n_genes = self._a.shape
-            self.directory = {"counts": {"cells": {}}}
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def to_anndata(self):
-            a = self._a.copy()
-            a.obsm["X_meniscus"] = stale_Z.copy()
-            return a
-
     fake_mod = types.ModuleType("panbiota_atlas")
     # Use PbxReader directly inside _FakePbxFile so we don't recurse into read_pbx!
     from meniscus import PbxReader as _PR

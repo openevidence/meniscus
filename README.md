@@ -48,7 +48,7 @@ You can also pass a `.pbx` archive or URL straight to any method, or run the com
 meniscus sample.pbx --out cleaned.h5ad --denoise
 ```
 
-`fit_transform` writes cleaned sparse counts to `adata.layers["meniscus_clean"]`, doublet probabilities and automatic calls to `adata.obs["meniscus_doublet_prob"]` and `adata.obs["meniscus_predicted_doublet"]`, removed ambient share to `adata.obs["meniscus_ambient_fraction"]`, droplet occupancy weights to `adata.obs["meniscus_occupancy"]`, and the batch-integrated embedding to `adata.obsm["X_meniscus"]`.
+`fit_transform` writes cleaned sparse counts to `adata.layers["meniscus_clean"]`, doublet probabilities and automatic calls to `adata.obs["meniscus_doublet_prob"]` and `adata.obs["meniscus_predicted_doublet"]`, removed and estimated ambient shares to `adata.obs["meniscus_ambient_fraction"]` and `adata.obs["meniscus_estimated_ambient_fraction"]`, droplet occupancy weights to `adata.obs["meniscus_occupancy"]`, and the batch-integrated embedding to `adata.obsm["X_meniscus"]`.
 
 ## Headline Results
 

@@ -1157,6 +1157,42 @@ def _rank_measure(negative: np.ndarray, positive: np.ndarray, mass: torch.Tensor
     return auc, math.sqrt(max(var_null, var_hm, 1e-12))
 
 
+def _fit_depth_richness_quad(
+    ls_ref: torch.Tensor,
+    ng_ref: torch.Tensor,
+    mass_ref: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fit centered/scaled float64 quadratic log(ng) ~ 1 + u + u^2 (cond ~ 3 across any UMI scale)."""
+    ls64 = ls_ref.double()
+    y64 = torch.log(ng_ref.double())
+    if mass_ref is None:
+        mu = ls64.mean()
+        sd = ((ls64 - mu) ** 2).mean().sqrt().clamp(min=1e-6)
+        u = (ls64 - mu) / sd
+        X = torch.stack([torch.ones_like(u), u, u * u], dim=1)
+        coef = torch.linalg.lstsq(X, y64[:, None]).solution[:, 0]
+    else:
+        w = mass_ref.double() / mass_ref.double().sum().clamp_min(1e-30)
+        mu = (w * ls64).sum()
+        sd = (w * (ls64 - mu) ** 2).sum().sqrt().clamp(min=1e-6)
+        u = (ls64 - mu) / sd
+        X = torch.stack([torch.ones_like(u), u, u * u], dim=1)
+        root = w.sqrt()[:, None]
+        coef = torch.linalg.lstsq(root * X, root * y64[:, None]).solution[:, 0]
+    return coef, mu, sd
+
+
+def _eval_depth_richness_residual(
+    ls: torch.Tensor,
+    ng: torch.Tensor,
+    coef: torch.Tensor,
+    mu: torch.Tensor,
+    sd: torch.Tensor,
+) -> torch.Tensor:
+    u = (ls.double() - mu) / sd
+    return (torch.log(ng.double()) - (coef[0] + coef[1] * u + coef[2] * u * u)).to(ls.dtype)
+
+
 def score_doublets_nb_pu(
     mat: RowBlockMatrix,
     phi_s: torch.Tensor,
@@ -1266,15 +1302,10 @@ def score_doublets_nb_pu(
         s0_axis = _effective_axis_sd(Z0_ref, mass_ref)
         sw_axis = _effective_axis_sd(Zw_ref, mass_ref)
 
-        # Depth-adjusted gene-richness residual
-        X_dm = torch.stack([torch.ones_like(ls_ref), ls_ref, ls_ref * ls_ref], dim=1)
+        # Depth-adjusted gene-richness residual (centered/scaled float64 quadratic basis)
         ng_ref = ng_b[ref_sub] if ref_sub is not None else ng_b
-        if mass_ref is None:
-            coef_rich = torch.linalg.lstsq(X_dm, torch.log(ng_ref)[:, None]).solution[:, 0]
-        else:
-            root = (mass_ref / mass_ref.sum().clamp_min(1e-30)).sqrt().to(X_dm.dtype)[:, None]
-            coef_rich = torch.linalg.lstsq(root * X_dm, root * torch.log(ng_ref)[:, None]).solution[:, 0]
-        rich_obs = torch.log(ng_b) - (coef_rich[0] + coef_rich[1] * ls_obs + coef_rich[2] * ls_obs * ls_obs)
+        coef_rich, mu_ls, sd_ls = _fit_depth_richness_quad(ls_ref, ng_ref, mass_ref)
+        rich_obs = _eval_depth_richness_residual(ls_obs, ng_b, coef_rich, mu_ls, sd_ls)
         rich_ref = rich_obs[ref_sub] if ref_sub is not None else rich_obs
         if mass_ref is None:
             r_mad = float((torch.median(torch.abs(rich_ref - torch.median(rich_ref))) * 1.4826).clamp(min=0.05).item())
@@ -1514,7 +1545,7 @@ def score_doublets_nb_pu(
             dL_syn = (ls_syn - _row_median(ls_sr[nb_ls])) if w_sr is None else (ls_syn - _median_measure(ls_sr[nb_ls], w_sr[nb_ls]))
             ng_syn = _occupied(r_syn, v_syn, n_syn, 0.5).float().clamp(min=1.0)
             del r_syn, v_syn
-            rich_syn = torch.log(ng_syn) - (coef_rich[0] + coef_rich[1] * ls_syn + coef_rich[2] * ls_syn * ls_syn)
+            rich_syn = _eval_depth_richness_residual(ls_syn, ng_syn, coef_rich, mu_ls, sd_ls)
 
             Z0_syn = Z_syn_full - z_mean
             Zw_syn = Z0_syn / z_sqrt_sd
