@@ -8,6 +8,7 @@ import math
 import os
 import pathlib
 import warnings
+from collections.abc import Mapping
 from typing import Any, Iterator
 import numpy as np
 import scipy.sparse as sp
@@ -24,12 +25,14 @@ from ._spectral import (
     project_anscombe_nb_frozen,
     estimate_conditional_eb_dispersion_streamed,
 )
-from ._ambient import decontaminate_ambient_spike_slab_streamed, empties_from_profile, sorted_droplets, summarise_empties
+from ._ambient import ENOUGH, decontaminate_ambient_spike_slab_streamed, empties_from_profile, sorted_droplets, summarise_empties
 from ._doublet import score_doublets_nb_pu, gpu_batched_knn, build_ivf_index
 from ._occupancy import estimate_sample_occupancy_blocks
 from ._alignment import fast_kmeans_anchors, batch_unique_safe_align, project_align_known_batches
 from ._denoising import _cuda_deterministic_scope, denoise_adaptive_manifold_eb, denoise_adaptive_manifold_eb_iter
-from ._pbx import PbxReader, is_pbx_source, read_pbx
+from ._io_10x import is_10x_source, read_10x
+from ._parallel import budgeted, thread_budget
+from ._pbx import PbxReader, _dedup_names, is_pbx_source, read_pbx
 
 
 def _row_fp_col_weights(n_vars: int) -> np.ndarray:
@@ -77,7 +80,7 @@ def _is_h5ad_path(obj: Any) -> bool:
 
 
 def _coerce_input(data: Any) -> tuple[Any, bool]:
-    """Load ``.pbx`` (local path, HTTP(S) URL, or PbxReader) or ``.h5ad`` path seamlessly."""
+    """Load ``.pbx`` (local path, HTTP(S) URL, or PbxReader), ``.h5ad`` path, or Cell Ranger folder or ``.h5`` path seamlessly."""
     if is_pbx_source(data):
         try:
             return read_pbx(data, as_anndata=True), True
@@ -95,6 +98,8 @@ def _coerce_input(data: Any) -> tuple[Any, bool]:
                 "install 'meniscus-sc[anndata]'."
             ) from exc
         return ad.read_h5ad(os.fspath(data)), True
+    if is_10x_source(data):
+        return read_10x(data), True
     return data, False
 
 
@@ -596,27 +601,60 @@ def _extract_aligned_empty_profile(
 
 
 
-def _summarise_empty_droplets(adata: Any, empty_adata: Any, cell_totals: np.ndarray, device: torch.device) -> np.ndarray:
-    """[2, genes] summary of the empty droplets (see ``summarise_empties``), genes in the order of ``adata.var_names``.
+def _stable_gene_ids(adata: Any) -> np.ndarray | None:
+    """Accession of every gene (``var['gene_id']``, or ``var['gene_ids']`` as scanpy names it), if there is a different one for each."""
+    for column in ("gene_id", "gene_ids"):
+        if column in adata.var.columns:
+            ids = np.asarray(adata.var[column].astype(str), dtype=str)
+            return ids if len(np.unique(ids)) == len(ids) else None
+    return None
 
-    Barcodes as deep as the cells (their 5th percentile) are left out: a cell may be in them.
+
+def _empty_gene_order(adata: Any | None, empty: Any, n_genes: int) -> np.ndarray:
+    """Columns of ``empty`` that hold the genes of the cells, in their order.
+
+    By gene ID where both have one, else by name; without names on both sides, by position. Names that occur more than once are
+    told apart by the order in which they occur, as ``var_names_make_unique`` does.
     """
-    ref_genes = np.asarray(adata.var_names, dtype=str)
-    emp_genes = np.asarray(empty_adata.var_names, dtype=str)
-    if len(np.unique(emp_genes)) != len(emp_genes):
-        raise ValueError("empty_adata.var_names contains duplicate gene names; call var_names_make_unique() first.")
-    emp_index = {g: i for i, g in enumerate(emp_genes)}
-    missing = [g for g in ref_genes if g not in emp_index]
+    if adata is None or not _is_anndata(empty):
+        n_empty = int(empty.shape[1])
+        if n_empty != n_genes:
+            raise ValueError(f"empty_adata has {n_empty} genes and the counts have {n_genes}: without gene names on both sides they must be the same genes in the same order.")
+        warnings.warn("empty_adata with non-AnnData input: genes are matched by column position.", UserWarning, stacklevel=5)
+        return np.arange(n_genes, dtype=np.int64)
+    ref, emp = _stable_gene_ids(adata), _stable_gene_ids(empty)
+    if ref is None or emp is None or not np.isin(ref, emp).all():
+        ref, emp = (np.asarray(x.var_names, dtype=str) for x in (adata, empty))
+        if len(np.unique(emp)) != len(emp):
+            if np.array_equal(ref, emp):
+                return np.arange(n_genes, dtype=np.int64)
+            warnings.warn("empty_adata.var_names contains duplicate gene names and there are no unique gene IDs to match: repeated names are matched in the order in which they occur.", UserWarning, stacklevel=5)
+            ref, emp = (np.asarray(_dedup_names(x.tolist()), dtype=str) for x in (ref, emp))
+    index = {g: i for i, g in enumerate(emp.tolist())}
+    missing = [g for g in ref.tolist() if g not in index]
     if missing:
         raise ValueError(
             f"empty_adata is missing {len(missing)} genes present in adata.var_names (e.g. {missing[:5]})."
         )
-    col_order = np.array([emp_index[g] for g in ref_genes], dtype=np.int64)
-    positive = cell_totals[cell_totals > 0]
-    u_max = float(np.quantile(positive, 0.05)) if positive.size else math.inf
+    return np.array([index[g] for g in ref.tolist()], dtype=np.int64)
 
-    X_in = empty_adata.X
-    n_all = int(X_in.shape[0])
+
+def _deepest_empty(cell_totals: np.ndarray) -> float:
+    """Barcodes as deep as the cells (their 5th percentile) are not taken for empty: a cell may be in them."""
+    positive = cell_totals[cell_totals > 0]
+    return float(np.quantile(positive, 0.05)) if positive.size else math.inf
+
+
+def _summarise_lanes(
+    empty: Any, col_order: np.ndarray, lanes: list[tuple[np.ndarray | None, np.ndarray]], device: torch.device
+) -> list[np.ndarray | None]:
+    """[2, genes] summary of the empty droplets of every lane (see ``summarise_empties``), genes in ``col_order``.
+
+    ``lanes``: which barcodes of ``empty`` belong to the lane (None: all of them), and the depths of the lane's cells. A lane
+    without any counts gets None.
+    """
+    X_in = empty.X if _is_anndata(empty) else empty
+    n_all, n_genes = int(X_in.shape[0]), int(X_in.shape[1])
     is_bk_em = _is_backed_matrix(X_in)
     step = 32_768 if is_bk_em else max(n_all, 1)
     read = lambda a: _to_clean_csr(X_in[a:min(a + step, n_all)] if is_bk_em else X_in)
@@ -624,30 +662,182 @@ def _summarise_empty_droplets(adata: Any, empty_adata: Any, cell_totals: np.ndar
     held = read(0) if step >= n_all else None                                 # in memory: cleaned once
     part = lambda a: held if held is not None else read(a)
     totals = np.concatenate([np.asarray(part(a).sum(axis=1)).ravel() for a in starts]) if n_all else np.zeros(0)
-    use = (totals > 0) & (totals <= u_max)
-    if not np.any(use):
-        warnings.warn(
-            f"empty_adata has no barcodes with 0 < UMI <= {u_max:.1f}; falling back to all barcodes for ambient profile.",
-            UserWarning,
-            stacklevel=3,
-        )
-        use = totals > 0
-    if not np.any(use):
+    found: list[np.ndarray | None] = []
+    for mine, cell_totals in lanes:
+        u_max = _deepest_empty(cell_totals)
+        some = (totals > 0) if mine is None else (totals > 0) & mine
+        use = some & (totals <= u_max)
+        if not np.any(some):
+            found.append(None)
+            continue
+        if not np.any(use):
+            warnings.warn(
+                f"empty_adata has no barcodes with 0 < UMI <= {u_max:.1f}; falling back to all barcodes for ambient profile.",
+                UserWarning,
+                stacklevel=5,
+            )
+            use = some
+
+        def blocks():
+            for a in starts:
+                sub = part(a)[use[a:a + step]].tocoo()
+                for i in range(0, sub.nnz, 8_000_000):
+                    q = slice(i, i + 8_000_000)
+                    yield tuple(torch.as_tensor(x[q], device=device) for x in (sub.row.astype(np.int64), sub.col.astype(np.int64), sub.data))
+
+        found.append(summarise_empties(blocks, n_genes, device)[:, col_order])
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return found
+
+
+def _summarise_empty_droplets(adata: Any | None, empty: Any, cell_totals: np.ndarray, device: torch.device, n_genes: int | None = None) -> np.ndarray:
+    """[2, genes] summary of all empty droplets together, genes in the order of ``adata.var_names`` (or of the counts, if they have no names)."""
+    order = _empty_gene_order(adata, empty, int(adata.n_vars) if n_genes is None else n_genes)
+    summary = _summarise_lanes(empty, order, [(None, cell_totals)], device)[0]
+    if summary is None:
         raise ValueError("empty_adata has zero total counts after empty-droplet selection.")
-    position = np.cumsum(use) - 1
-
-    def blocks():
-        for a in starts:
-            sub = part(a)[use[a:a + step]].tocoo()
-            for i in range(0, sub.nnz, 8_000_000):
-                q = slice(i, i + 8_000_000)
-                row = torch.as_tensor(sub.row[q].astype(np.int64), device=device) + int(position[a] + (not use[a]))
-                yield row, torch.as_tensor(sub.col[q].astype(np.int64), device=device), torch.as_tensor(sub.data[q], device=device)
-
-    summary = summarise_empties(blocks, len(emp_genes), device)[:, col_order]
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
     return summary
+
+
+def _resolve_empties(
+    adata: Any | None, empty: Any, n_genes: int, cell_totals: np.ndarray, sample_idx: np.ndarray, sample_map: dict | None,
+    sample_key: str | None, device: torch.device,
+) -> list[np.ndarray | None]:
+    """Summary of the empty droplets of every sample, each from its own lane; None for a sample of which there are none.
+
+    ``empty``: one set of droplets, split by ``obs[sample_key]`` if it has that column and shared by all samples if not, or a
+    mapping from sample to its droplets (objects or paths).
+    """
+    n_samples = int(sample_idx.max()) + 1
+    names = [str(k) for k, _ in sorted(sample_map.items(), key=lambda kv: kv[1])] if sample_map is not None else [None] * n_samples
+    depths = [cell_totals[sample_idx == s] for s in range(n_samples)]
+    if isinstance(empty, Mapping):
+        given = {str(k): v for k, v in empty.items()}
+        if names == [None] and len(given) == 1:
+            names = list(given)
+        labels, found = list(given), []
+        for name, depth in zip(names, depths):
+            if name not in given:
+                found.append(None)
+                continue
+            lane, _ = _coerce_input(given[name])
+            found += _summarise_lanes(lane, _empty_gene_order(adata, lane, n_genes), [(None, depth)], device)
+    else:
+        if sample_key is None or not _is_anndata(empty) or sample_key not in empty.obs.columns:
+            shared = _summarise_empty_droplets(adata, empty, cell_totals, device, n_genes)
+            if n_samples > 1:
+                warnings.warn(
+                    f"empty_adata does not say which sample its droplets are from{f' (no obs[{sample_key!r}])' if sample_key else ''}: "
+                    f"one soup profile is shared by all {n_samples} samples. Tag them, or pass a dict of sample to empty droplets.",
+                    UserWarning,
+                    stacklevel=4,
+                )
+            return [shared] * n_samples
+        lane_of = empty.obs[sample_key].astype(str).to_numpy()
+        labels = np.unique(lane_of).tolist()
+        found = _summarise_lanes(empty, _empty_gene_order(adata, empty, n_genes), [(lane_of == name, depth) for name, depth in zip(names, depths)], device)
+    lacking = [name for name, summary in zip(names, found) if summary is None]
+    if lacking:
+        warnings.warn(
+            f"empty_adata has no droplets of {len(lacking)} of {n_samples} samples (e.g. {lacking[:3]}; it has {labels[:3]}): "
+            "their soup is estimated from their own droplets.",
+            UserWarning,
+            stacklevel=4,
+        )
+    return found
+
+
+def _own_empties(mat: RowBlockMatrix, sample_starts: np.ndarray, occupied: np.ndarray, totals: np.ndarray, device: torch.device) -> list[np.ndarray | None]:
+    """The same summary for every sample from the droplets of an unfiltered matrix that hold no cell; None where there are fewer than ``ENOUGH``."""
+    found: list[np.ndarray | None] = []
+    for a, b in zip(sample_starts[:-1].tolist(), sample_starts[1:].tolist()):
+        cells, depth = occupied[a:b], totals[a:b]
+        use = ~cells & (depth > 0) & (depth <= _deepest_empty(depth[cells]))
+        if int(use.sum()) < ENOUGH or not cells.any():
+            found.append(None)
+            continue
+        use_t = torch.as_tensor(use, device=device)
+
+        def blocks():
+            for r0, _, row, gene, x in mat.iter_row_range(a, b):
+                for i in range(0, row.numel(), 8_000_000):
+                    q = slice(i, i + 8_000_000)
+                    keep = use_t[row[q].long() + (r0 - a)]
+                    yield row[q][keep].long(), gene[q][keep].long(), x[q][keep]
+
+        found.append(summarise_empties(blocks, mat.n_vars, device))
+    return found
+
+
+def _as_stack(empties: np.ndarray | list[np.ndarray | None] | None) -> np.ndarray | list[np.ndarray | None] | None:
+    """[samples, 2, genes] if every sample has a summary, None if no sample has one, else the list."""
+    if not isinstance(empties, list):
+        return empties
+    lacking = [e is None for e in empties]
+    return None if all(lacking) else empties if any(lacking) else np.stack(empties)
+
+
+def _put_back_empty_rows(amb: dict, occupied: np.ndarray, occupancy: np.ndarray, totals: np.ndarray, X_src: Any, row_order: np.ndarray | None, device: torch.device) -> dict:
+    """Results of the ambient model, which saw droplets with a cell only, for all droplets.
+
+    Nothing is removed from a droplet without a cell: its counts stay as they are, for it is marked as empty. The share of
+    ambient RNA that is estimated for it is the probability that it holds no cell.
+    """
+    rows = torch.as_tensor(occupied, device=device)
+    out = dict(amb)
+    for name, rest in (("ambient_fraction", np.zeros(len(occupied))), ("estimated_ambient_fraction", (1.0 - occupancy) * (totals > 0))):
+        out[name] = torch.as_tensor(rest, dtype=torch.float32, device=device)
+        out[name][rows] = amb[name]
+    if amb["X_clean"] is not None:
+        order = np.arange(len(occupied), dtype=np.int64) if row_order is None else row_order
+        raw = RowBlockMatrix(X_src, device=torch.device("cpu"), row_order=order[~occupied])
+        stack = sp.vstack([amb["X_clean"], *(raw._extract_row_slice_csr(a, b) for a, b in raw._blocks)], format="csr")
+        place = np.empty(len(occupied), dtype=np.int64)
+        place[np.concatenate([np.flatnonzero(occupied), np.flatnonzero(~occupied)])] = np.arange(len(occupied))
+        out["X_clean"] = stack[place]
+    return out
+
+
+def _round_counts(X: sp.csr_matrix, seed: int) -> sp.csr_matrix:
+    """Whole counts that are right on average: every count is rounded up with the probability of its fraction, else down."""
+    x = X.data.astype(np.float64)
+    whole = np.floor(x)
+    whole += np.random.default_rng(seed).random(x.shape) < x - whole
+    kind = np.int32 if x.size == 0 or whole.max() <= np.iinfo(np.int32).max else np.int64
+    out = sp.csr_matrix((whole.astype(kind), X.indices.copy(), X.indptr.copy()), shape=X.shape)
+    out.eliminate_zeros()
+    return out
+
+
+class BackedResult(dict):
+    """Result of fitting an AnnData whose counts stay on disk.
+
+    It can be used as the AnnData that an in-memory fit returns (``result.obs``, ``result.obsm``, ``result.write_h5ad(...)``;
+    ``result.adata`` is that object, and its ``X`` still reads from the input file), and as the dict of arrays that a matrix
+    input returns (``result["Z"]``). The object that was passed in is left as it was.
+    """
+
+    def __init__(self, adata: Any, arrays: dict):
+        super().__init__(arrays)
+        self.adata = adata
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "adata" or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.adata, name)
+
+    def __getitem__(self, key: Any) -> Any:
+        return super().__getitem__(key) if isinstance(key, str) else self.adata[key]
+
+
+def _on_disk_view(adata: Any) -> Any:
+    """An AnnData of its own with the annotation of a backed one, and with the counts where they are."""
+    return type(adata)(
+        X=adata.X, obs=adata.obs.copy(), var=adata.var.copy(), uns=dict(adata.uns), obsm=dict(adata.obsm), varm=dict(adata.varm),
+        obsp=dict(adata.obsp), varp=dict(adata.varp), layers={k: adata.layers[k] for k in adata.layers if k is not None},  # None: X itself, to anndata 0.13
+        raw=None if adata.raw is None else {"X": adata.raw.X, "var": adata.raw.var, "varm": dict(adata.raw.varm)},
+    )
 
 
 class Meniscus:
@@ -661,9 +851,15 @@ class Meniscus:
       - Batch-aware latent representation with zero-drift online ``transform()`` and ``save()``/``load()``.
     """
 
-    def __init__(self, device: str | torch.device = "auto", seed: int = 0):
+    def __init__(self, device: str | torch.device = "auto", seed: int = 0, n_threads: int | None = None):
+        """``n_threads``: CPU threads to use (None: as many as torch is set to). Samples are worked on side by side within them.
+
+        The number is no setting of the model, but the decomposition of all cells rounds differently between numbers, and the
+        simulated doublets amplify that: on larger data, doublet scores are reproducible for one number, not between numbers.
+        """
         self.device = resolve_device(device)
         self.seed = int(seed)
+        self.n_threads = None if n_threads is None else max(1, int(n_threads))
         self.fitted_ = False
         self.align_state_ = None
         self.batch_key_ = None
@@ -705,6 +901,7 @@ class Meniscus:
         empty_adata: Any | None = None,
         copy: bool = False,
         materialize_clean: bool = True,
+        round_counts: bool = False,
     ) -> Any:
         """Fit Meniscus on raw UMI/read counts and return the processed object.
 
@@ -716,11 +913,18 @@ class Meniscus:
             Optional physical microfluidic capture channel (controls PCR factor phi_s, doublet
             simulation, and ambient decontamination). Defaults to batch_key / batch_idx when omitted,
             preserving 100% backward compatibility while handling multiplexed/hashed cohorts cleanly.
+        empty_adata:
+            Empty droplets that tell what is in the soup: AnnData, matrix or path. With several samples, each takes its own: tag
+            the droplets in ``obs[sample_key]``, or pass a dict of sample to droplets. An unfiltered matrix needs none: its empty
+            droplets are found, used, and marked in ``obs['meniscus_is_empty']``.
         materialize_clean:
             If False on very large out-of-core runs, skips assembling full host CSR X_clean while
             still computing all latent, doublet, ambient_fraction, and dispersion outputs.
+        round_counts:
+            If True, cleaned counts are whole numbers (int32), for tools that ask for them. Each is rounded up or down at random
+            (from ``seed``) so that it is right on average. They are molecules, also if the input was scaled per cell.
         """
-        with _cuda_deterministic_scope(self.device):
+        with thread_budget(self.n_threads), _cuda_deterministic_scope(self.device):
             return self._fit_transform_impl(
                 data,
                 batch_key=batch_key,
@@ -732,6 +936,7 @@ class Meniscus:
                 empty_adata=empty_adata,
                 copy=copy,
                 materialize_clean=materialize_clean,
+                round_counts=round_counts,
             )
 
     def _fit_transform_impl(
@@ -746,12 +951,14 @@ class Meniscus:
         empty_adata: Any | None = None,
         copy: bool = False,
         materialize_clean: bool = True,
+        round_counts: bool = False,
     ) -> Any:
         data, _ = _coerce_input(data)
         if empty_adata is not None:
             empty_adata, _ = _coerce_input(empty_adata)
         is_ad = _is_anndata(data)
         is_backed = False
+        on_disk = False
         if is_ad:
             is_backed = bool(getattr(data, "isbacked", False))
             if is_backed and copy:
@@ -759,6 +966,7 @@ class Meniscus:
             adata = data.copy() if (copy and not is_backed) else data
             X_raw_in = adata.layers[layer] if layer is not None else adata.X
             if is_backed or _is_backed_matrix(X_raw_in):
+                on_disk = True
                 X_maybe, bk_rec = _backed_maybe_recover_linear(X_raw_in, warn=True)
                 is_backed = not bk_rec
                 X_src = X_maybe
@@ -854,17 +1062,9 @@ class Meniscus:
         active_idx = np.flatnonzero(active_genes).astype(np.int64)
         G_act = int(active_idx.size)
 
-        if empty_adata is not None and not is_ad:
-            warnings.warn(
-                "empty_adata was provided with non-AnnData input and will be ignored; pass empty_profile= or an AnnData object.",
-                UserWarning,
-                stacklevel=2,
-            )
         B = int(batch_idx_np.max()) + 1
         S = int(sample_idx_np.max()) + 1
-        empties: np.ndarray | None = None
-        ep_arr = None
-        summary = None
+        empties: np.ndarray | list[np.ndarray | None] | None = None
         if empty_profile is not None:
             ep_arr = np.asarray(empty_profile, dtype=np.float64)
             if not np.all(np.isfinite(ep_arr)) or float(ep_arr.min()) < 0.0:
@@ -879,11 +1079,11 @@ class Meniscus:
             if float(total.min()) <= 0.0:
                 raise ValueError("empty_profile must have a positive total.")
             empties = empties_from_profile(ep_arr / total, S)[..., active_genes]
-        elif is_ad and empty_adata is not None:
-            summary = _summarise_empty_droplets(adata, empty_adata, cell_totals, self.device)
-            summary_act = summary[:, active_genes]
-            if float(summary_act[0].sum()) > 0.0:
-                empties = np.broadcast_to(summary_act[None], (S, *summary_act.shape))
+        elif empty_adata is not None:
+            eff_key = None if sample_idx is not None else (sample_key if sample_key is not None else (batch_key if batch_idx is None else None))
+            summaries = _resolve_empties(adata, empty_adata, G_full, cell_totals, sample_idx_np, sample_lmap, eff_key, self.device)
+            empties = [None if e is None or not e[0, active_genes].any() else e[:, active_genes] for e in summaries]
+            empties = None if all(e is None for e in empties) else empties
 
         device = self.device
         # Stable permutation grouping cells contiguously by physical sample_idx ONCE -> strictly O(nnz)!
@@ -1017,11 +1217,11 @@ class Meniscus:
                 amb = decontaminate_ambient_spike_slab_streamed(
                     mat, phi_cell, torch.zeros(N_full, dtype=torch.long, device=device), torch.ones(N_full, dtype=torch.float32, device=device),
                     sample_starts, L_eff, theta_g, 1, S, G_act, G_full, active_idx,
-                    empties=empties, materialize_clean=(materialize_clean and not is_backed),
+                    empties=_as_stack(empties), materialize_clean=materialize_clean,
                 )
             else:
-                if materialize_clean and not is_backed:
-                    X_clean_raw = X_src.tocsr().astype(np.float32).copy()
+                if materialize_clean:
+                    X_clean_raw = (_backed_to_clean_csr(X_src) if is_backed else X_src.tocsr()).astype(np.float32).copy()
                     if s_order is not None:
                         X_clean_raw = X_clean_raw[s_order].tocsr()
                 else:
@@ -1056,12 +1256,25 @@ class Meniscus:
                 if B > 1
                 else spec_raw["Z"]
             )
-            state_amb = sorted_droplets(mat, phi_cell, fast_kmeans_anchors(Z_for_amb, max(M_micro, K_star + 1), seed=self.seed))          # K components tell K + 1 groups apart
+            # Droplets without a cell tell what is in the soup, unless the caller did, and are no cell type of their own. (Not where all
+            # droplets are alike, above: there, only their depth would tell them from cells, and what they hold is no evidence of soup.)
+            drained = False
+            if mat_occ is not None:
+                totals_ord = cell_totals if row_order is None else cell_totals[row_order]
+                own = _own_empties(mat, sample_starts, occ_keep_np, totals_ord, device)
+                drained = any(e is not None for e in own)
+                if empties is None or isinstance(empties, list):
+                    empties = [mine if given is None else given for given, mine in zip(empties or [None] * S, own)]
+            amb_mat, amb_starts = (mat_occ, occ_starts) if drained else (mat, sample_starts)
+            for_amb = (lambda t: t[occ_keep_t]) if drained else (lambda t: t)
+            state_amb = sorted_droplets(amb_mat, for_amb(phi_cell), fast_kmeans_anchors(for_amb(Z_for_amb), max(M_micro, K_star + 1), seed=self.seed))          # K components tell K + 1 groups apart
             M_amb = int(state_amb.max().item()) + 1
             amb = decontaminate_ambient_spike_slab_streamed(
-                mat, phi_cell, state_amb, singlet_w, sample_starts, L_eff, theta_g, M_amb, S, G_act, G_full, active_idx,
-                empties=empties, materialize_clean=(materialize_clean and not is_backed),
+                amb_mat, for_amb(phi_cell), state_amb, for_amb(singlet_w), amb_starts, for_amb(L_eff), theta_g, M_amb, S, G_act, G_full, active_idx,
+                empties=_as_stack(empties), materialize_clean=materialize_clean,
             )
+            if drained:
+                amb = _put_back_empty_rows(amb, occ_keep_np, occ_w_np, totals_ord, X_src, row_order, device)
             del Z_for_amb
 
             # 6. Depth-Invariant Rate Embedding Z_rate (globally centered log1p(X_eff * L_ref / L_eff) weighted
@@ -1119,12 +1332,14 @@ class Meniscus:
             occ_w_out = occ_w_np.astype(np.float32)
             X_clean = amb["X_clean"]
         _lin_sc = getattr(X_src, "_meniscus_linear_row_scale", None)
-        if _lin_sc is not None and X_clean is not None and sp.isspmatrix_csr(X_clean) and X_clean.nnz > 0:
+        if _lin_sc is not None and not round_counts and X_clean is not None and sp.isspmatrix_csr(X_clean) and X_clean.nnz > 0:
             X_clean = X_clean.copy()
             X_clean.data = (X_clean.data * np.repeat(_lin_sc, np.diff(X_clean.indptr))).astype(np.float32)
 
         if X_clean is not None:
             X_clean.eliminate_zeros()
+            if round_counts:
+                X_clean = _round_counts(X_clean, self.seed)
 
         theta_full = np.full(G_full, float(torch.median(theta_g).item()), dtype=np.float32)
         theta_full[active_genes] = theta_g.detach().cpu().numpy()
@@ -1275,7 +1490,7 @@ class Meniscus:
         if occ_active and n_raw_bc > 0 and (n_emp_bc / float(n_raw_bc)) >= 0.05:
             warnings.warn(
                 f"Meniscus detected {n_emp_bc:,} / {n_raw_bc:,} ({100.0 * n_emp_bc / n_raw_bc:.1f}%) likely empty barcodes "
-                "(see obs['meniscus_occupancy'] / 'occupancy_weights'); spectral and doublet calibration focused on occupied droplets.",
+                "(see obs['meniscus_is_empty'] and obs['meniscus_occupancy'] / 'occupancy_weights'); spectral and doublet calibration focused on occupied droplets.",
                 UserWarning,
                 stacklevel=3,
             )
@@ -1286,23 +1501,25 @@ class Meniscus:
         # Reactive Merkle provenance (< 1 ms, zero extra matrix pass, HDF5-safe strings)
         up_prov = ""
         if is_ad:
-            v_uns = adata.uns.get("vernier")
-            if isinstance(v_uns, dict) and isinstance(v_uns.get("provenance_sha256"), str):
-                up_prov = v_uns["provenance_sha256"]
-            elif isinstance(adata.uns.get("provenance_sha256"), str):
-                up_prov = adata.uns["provenance_sha256"]
+            records = [adata.uns.get(key) for key in ("vernier_provenance", "vernier")]
+            shas = [r.get("provenance_sha256") for r in records if isinstance(r, Mapping)] + [adata.uns.get("provenance_sha256")]
+            up_prov = next((sha for sha in shas if isinstance(sha, str) and sha), "")
         from . import __version__ as _meniscus_ver
         _nnz_prov = int(X_src.nnz) if sp.issparse(X_src) else int(n_raw_bc * G_full)
         _prov_payload = f"{up_prov}|meniscus:{_meniscus_ver}|{N_full}x{G_full}:{_nnz_prov}:{tot_umi_f64:.6f}|{n_occ_bc}|{n_dbl_removed}|{amb_umi_frac:.8f}"
         meniscus_prov = hashlib.sha256(_prov_payload.encode("utf-8")).hexdigest()
 
-        if is_ad and not is_backed:
+        is_empty_np = (occ_w_out < 0.5) | (cell_totals <= 0)  # a barcode without a molecule is empty whatever its sample looks like
+        if is_ad:
+            if on_disk:
+                adata = _on_disk_view(adata)
             adata.obsm["X_meniscus"] = Z_np
             if X_clean is not None:
                 adata.layers["meniscus_clean"] = X_clean
             adata.obs["meniscus_ambient_fraction"] = rho_i
             adata.obs["meniscus_estimated_ambient_fraction"] = est_rho_i
             adata.obs["meniscus_occupancy"] = occ_w_out
+            adata.obs["meniscus_is_empty"] = is_empty_np
             adata.obs["meniscus_doublet_prob"] = dbl_prob_np
             adata.obs["meniscus_predicted_doublet"] = pred_dbl_np
             adata.obs["meniscus_doublet_score"] = dbl_score_np
@@ -1329,14 +1546,16 @@ class Meniscus:
                 "upstream_provenance_sha256": up_prov,
                 "meniscus_provenance_sha256": meniscus_prov,
             }
-            return adata
+            if not on_disk:
+                return adata
 
-        return {
+        arrays = {
             "Z": Z_np,
             "X_clean": X_clean,
             "ambient_fraction": rho_i,
             "estimated_ambient_fraction": est_rho_i,
             "occupancy_weights": occ_w_out,
+            "is_empty": is_empty_np,
             "doublet_prob": dbl_prob_np,
             "predicted_doublet": pred_dbl_np,
             "doublet_log_bf": dbl_score_np,
@@ -1362,6 +1581,7 @@ class Meniscus:
             "upstream_provenance_sha256": up_prov,
             "meniscus_provenance_sha256": meniscus_prov,
         }
+        return BackedResult(adata, arrays) if is_ad else arrays
 
     def transform(
         self,
@@ -1379,7 +1599,7 @@ class Meniscus:
         When ``unseen_batch=True``, skips reference batch-offset interpolation and does not
         subtract cohort mean, keeping single-cell-type queries safe from collapsing to zero.
         """
-        with _cuda_deterministic_scope(self.device):
+        with thread_budget(self.n_threads), _cuda_deterministic_scope(self.device):
             return self._transform_impl(
                 data_new,
                 layer=layer,
@@ -1957,7 +2177,7 @@ class Meniscus:
                 return sp.csr_matrix((N_d, N_d), dtype=np.float32), L_row.astype(np.float32)
             return mu_out
         amb_use = self._resolve_denoise_ambient_fraction(data_coerced, X_csr, Z, csr_fp=csr_fp)
-        with _cuda_deterministic_scope(self.device):
+        with thread_budget(self.n_threads), _cuda_deterministic_scope(self.device):
             den_out = denoise_adaptive_manifold_eb(
                 X_csr,
                 Z_use,
@@ -2021,7 +2241,7 @@ class Meniscus:
                     yield r0, r1, (L_row[r0:r1, None] * p_sub[None, :]).astype(np.float32)
             return _gen_c()
         amb_use = self._resolve_denoise_ambient_fraction(data_coerced, X_csr, Z, csr_fp=csr_fp)
-        base_it = denoise_adaptive_manifold_eb_iter(
+        base_it = budgeted(denoise_adaptive_manifold_eb_iter(
             X_csr,
             Z_use,
             self.theta_full_,
@@ -2032,7 +2252,7 @@ class Meniscus:
             chunk_rows=chunk_rows,
             axis=axis,
             ambient_fraction=amb_use,
-        )
+        ), self.n_threads)
         if _lin_sc is None:
             return base_it
         def _scaled_it():

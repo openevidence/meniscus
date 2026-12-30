@@ -1,12 +1,11 @@
 cff-version: 1.2.0
-message: "If you use Meniscus in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
-title: "Meniscus: Unified Count-Physics Single-Cell Preprocessing"
+message: "If you use Meniscus in your work, please cite it using the metadata below."
+title: "Meniscus: Zero-Tuning Unified Single-Cell RNA-seq Preprocessing"
 type: software
-version: "0.21.0"
+version: "0.22.0"
 date-released: "2026-12-29"
 license: MIT
 repository-code: "https://github.com/openevidence/meniscus"
-url: "https://github.com/openevidence/meniscus"
 authors:
   - family-names: Tarashansky
     given-names: Alexander
@@ -14,4 +13,9 @@ authors:
   - name: OpenEvidence
 contact:
   - name: OpenEvidence
-    website: "https://www.openevidence.com"
+keywords:
+  - single-cell RNA-seq
+  - ambient RNA decontamination
+  - doublet detection
+  - batch correction
+  - denoising
