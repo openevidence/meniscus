@@ -2476,7 +2476,7 @@
         "readme_index": 1
       },
       {
-        "name": "sealed.dbl_primary.auprc",
+        "name": "blind.dbl_primary.auprc",
         "base": 0.4457,
         "head": 0.5265,
         "higher_is_better": true,
@@ -2485,7 +2485,7 @@
         "readme_index": 0
       },
       {
-        "name": "sealed.dbl_primary.auroc",
+        "name": "blind.dbl_primary.auroc",
         "base": 0.7872,
         "head": 0.8439,
         "higher_is_better": true,
@@ -2494,7 +2494,7 @@
         "readme_index": 1
       },
       {
-        "name": "sealed.dbl_primary.brier",
+        "name": "blind.dbl_primary.brier",
         "base": 0.0627,
         "head": 0.0536,
         "higher_is_better": false,
@@ -2503,7 +2503,7 @@
         "readme_index": 2
       },
       {
-        "name": "sealed.dbl_primary.f1_auto",
+        "name": "blind.dbl_primary.f1_auto",
         "base": 0.5205,
         "head": 0.5157,
         "higher_is_better": true,
@@ -2512,7 +2512,7 @@
         "readme_index": 0
       },
       {
-        "name": "sealed.dbl_primary.tied_at_1_pct",
+        "name": "blind.dbl_primary.tied_at_1_pct",
         "base": 3.9,
         "head": 0.0,
         "higher_is_better": false,
@@ -2521,7 +2521,7 @@
         "readme_index": 1
       },
       {
-        "name": "sealed.dbl_primary.same_seed_4x_flip_pct",
+        "name": "blind.dbl_primary.same_seed_4x_flip_pct",
         "base": 0.0,
         "head": 0.0,
         "higher_is_better": false,
@@ -2530,13 +2530,13 @@
         "readme_index": 2
       },
       {
-        "name": "sealed.dbl_primary.wall_s",
+        "name": "blind.dbl_primary.wall_s",
         "base": 1.53,
         "head": 3.14,
         "higher_is_better": false
       },
       {
-        "name": "sealed.dbl_primary.vram_mb",
+        "name": "blind.dbl_primary.vram_mb",
         "base": 2263.2,
         "head": 3591.76,
         "higher_is_better": false
@@ -6671,50 +6671,50 @@
         "note": "Synthetic 2-batch toy mixing trade (overall scIB Total improved across open Clean-7, sealed, and original Clean-4; Batch rose on 7 model-selection atlases and dipped on open All-9 and sealed)"
       },
       {
-        "name": "sealed.dbl_primary.auprc",
+        "name": "blind.dbl_primary.auprc",
         "base": 0.5265,
         "head": 0.5242,
         "higher_is_better": true
       },
       {
-        "name": "sealed.dbl_primary.auroc",
+        "name": "blind.dbl_primary.auroc",
         "base": 0.8439,
         "head": 0.8435,
         "higher_is_better": true
       },
       {
-        "name": "sealed.dbl_primary.brier",
+        "name": "blind.dbl_primary.brier",
         "base": 0.0536,
         "head": 0.0537,
         "higher_is_better": false
       },
       {
-        "name": "sealed.dbl_primary.f1_auto",
+        "name": "blind.dbl_primary.f1_auto",
         "base": 0.5157,
         "head": 0.526,
         "higher_is_better": true
       },
       {
-        "name": "sealed.dbl_primary.tied_at_1_pct",
+        "name": "blind.dbl_primary.tied_at_1_pct",
         "base": 0.0,
         "head": 0.0,
         "higher_is_better": false
       },
       {
-        "name": "sealed.dbl_primary.same_seed_4x_flip_pct",
+        "name": "blind.dbl_primary.same_seed_4x_flip_pct",
         "base": 0.0,
         "head": 0.0,
         "higher_is_better": false,
         "null_class": "seed"
       },
       {
-        "name": "sealed.dbl_primary.wall_s",
+        "name": "blind.dbl_primary.wall_s",
         "base": 2.74,
         "head": 2.33,
         "higher_is_better": false
       },
       {
-        "name": "sealed.dbl_primary.vram_mb",
+        "name": "blind.dbl_primary.vram_mb",
         "base": 3591.76,
         "head": 2236.42,
         "higher_is_better": false

@@ -1,7 +1,5 @@
 # Meniscus
 
-[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meniscus/blob/main/paper/MENISCUS.pdf)
-
 **One count-physics model that replaces four separate single-cell RNA-seq preprocessing tools, with zero tuning knobs.**
 
 https://github.com/user-attachments/assets/2ae559bc-5c40-446b-aaaa-2be35377599a
