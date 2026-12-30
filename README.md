@@ -85,10 +85,10 @@ Meniscus fits a single Negative Binomial count model directly to raw molecules i
 
 ```bibtex
 @software{tarashansky2026meniscus,
-  author    = {Tarashansky, Alexander},
-  title     = {Meniscus: Unified Count-Physics Preprocessing for Single-Cell RNA Sequencing},
-  year      = {2026},
-  publisher = {OpenEvidence},
-  url       = {https://github.com/openevidence/meniscus}
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {Meniscus: Unified Count-Physics Single-Cell Preprocessing},
+  year    = {2026},
+  url     = {https://github.com/openevidence/meniscus},
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
