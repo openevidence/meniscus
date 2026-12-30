@@ -34,6 +34,7 @@ import torch
 from torch import Tensor
 
 from ._matrix import RowBlockMatrix
+from ._parallel import map_samples, sample_workers
 
 F64 = torch.float64
 Blocks = Callable[[], Iterator[tuple[Tensor, Tensor, Tensor]]]
@@ -872,8 +873,9 @@ class _Levels:
     def grows(self, t: _Tables, state: _State) -> Tensor:
         """Log likelihood of how genes follow depth at every level [V, G, E], if all types make them."""
         found, deviations = [], state.deviation.gather(2, (t.asked.at + 2 * self.L - state.load.shape[1])[:, None].expand(-1, state.deviation.shape[1], -1))
-        for a in range(0, deviations.shape[1], GENES):
-            part, deviation = t.genes(slice(a, a + GENES)), deviations[:, a:a + GENES]
+        g_step = 256 if self.device.type == "cpu" else GENES
+        for a in range(0, deviations.shape[1], g_step):
+            part, deviation = t.genes(slice(a, a + g_step)), deviations[:, a:a + g_step]
             found.append(self.deviates(*(v.sum(1) for v in self.follows(part, part.slope, state.pace, state.spread, deviation)), state.common[:, None, None], deviation)[0])
         return torch.cat(found, 1)
 
@@ -889,14 +891,15 @@ class _Levels:
         smear = torch.cat([_blur(self.J, (lambda k: k / k.sum())((1 + (distance / s) ** 2 / TAIL) ** (-(TAIL + 1) / 2))) for s in ALIKE], 1)
         moves, level = torch.arange(-40, 41, device=self.device), torch.arange(self.L, device=self.device)                    # offsets up to four log units either way
         at = lambda move: (self.J - 1 - level[:, None] - move).clamp(0, self.J - 1)          # where on the grid of rates a level lies, moved
-        for a in range(0, rate.shape[1], GENES):
-            r = rate[:, a:a + GENES]
+        g_step = 256 if self.device.type == "cpu" else GENES
+        for a in range(0, rate.shape[1], g_step):
+            r = rate[:, a:a + g_step]
             shows = torch.log((r @ smear).clamp(min=1e-30)).reshape(*r.shape[:2], len(ALIKE), self.J)
             each = sum(show[..., at(move)[:, 0]] for show, move in zip(shows, known.offset))                   # [G, spreads, E]
             joint = each + torch.log(known.spread.float())[:, None] + torch.log(known.law.float())
             found.append(torch.logsumexp(joint.double(), (1, 2)))
             if wanted is not None:
-                q = torch.softmax(joint.reshape(len(joint), -1), 1).reshape(joint.shape) * wanted[a:a + GENES].float()[:, None, None]
+                q = torch.softmax(joint.reshape(len(joint), -1), 1).reshape(joint.shape) * wanted[a:a + g_step].float()[:, None, None]
                 fits = torch.stack([(q.flatten(0, 1).T @ show.flatten(0, 1)).gather(1, at(moves)).sum(0) for show in shows]).double()          # [types, moves]
                 now = fits, q.sum((0, 2)).double(), q.sum((0, 1)).double()
                 sums = now if sums is None else tuple(x + y for x, y in zip(sums, now))
@@ -2239,12 +2242,12 @@ def remove_ambient_rna(
     M: int,
     G_full: int,
     active_idx_np: np.ndarray,
-    empties: np.ndarray | None = None,
+    empties: np.ndarray | list[np.ndarray | None] | None = None,
     materialize_clean: bool = True,
 ) -> dict:
     """Expected native counts of every droplet, sample by sample (each capture channel has its own soup).
 
-    ``empties``: [samples, 2, genes] summaries of the empty droplets (``summarise_empties``), or None.
+    ``empties``: [samples, 2, genes] summaries of the empty droplets (``summarise_empties``), or None, also for single samples.
     """
     device, N, S, G = mat.device, mat.n_obs, len(sample_starts) - 1, mat.n_vars
     lineage, n_lineages = merge_states_by_chi2_jsd(mat, phi_cell, state_idx, torch.ones_like(singlet_w), M, G)
@@ -2255,10 +2258,21 @@ def remove_ambient_rna(
     parts: list[sp.csr_matrix] = []
     output = (_CleanCSR(mat, G_full, active_idx_np)
               if materialize_clean and device.type == "cpu" and mat.total_nnz >= 0 else None)
-    for s in range(S):
+
+    def keep_block(r0: int, r1: int, row: Tensor, gene: Tensor, kept: Tensor) -> None:
+        if output is not None:
+            output.write(r0, r1, row.numpy(), gene.numpy(), kept.numpy())
+        else:
+            keep = kept > 0
+            r_np, g_np = row[keep].cpu().numpy(), active_idx_np[gene[keep].cpu().numpy()].astype(np.int32)
+            indptr = np.r_[0, np.cumsum(np.bincount(r_np, minlength=r1 - r0))]
+            parts.append(sp.csr_matrix((kept[keep].cpu().numpy(), g_np, indptr), shape=(r1 - r0, G_full)))
+
+    def clean_sample(s: int, store: Callable[..., None]) -> dict | None:
+        """What is found in one sample; its cleaned counts go to ``store`` block by block."""
         a, b = int(sample_starts[s]), int(sample_starts[s + 1])
         if b == a:
-            continue
+            return None
         phi = phi_cell[a:b].double().clamp(min=_copies(x for *_, x in mat.iter_row_range(a, b)))
 
         def blocks() -> Iterator[tuple[Tensor, Tensor, Tensor]]:
@@ -2273,16 +2287,11 @@ def remove_ambient_rna(
         if bool((depth > 0).any()):
             _, state = torch.unique(state_idx[a:b], return_inverse=True)
             _, line = torch.unique(lineage[a:b], return_inverse=True)
-            given = None if empties is None else torch.as_tensor(np.array(empties[s]), dtype=F64, device=device)
+            given = None if empties is None or empties[s] is None else torch.as_tensor(np.array(empties[s]), dtype=F64, device=device)
             counted = _molecules(((row, gene, x * phi[row]) for row, gene, x in blocks()), line, int(line.max()) + 1, G)
             if counted < 0:
-                warnings.warn(f"The values of a sample of {b - a} droplets differ less from droplet to droplet than counts of molecules can: ambient evidence is penalized accordingly.", UserWarning, stacklevel=3)
+                warnings.warn(f"The values of a sample of {b - a} droplets differ less from droplet to droplet than counts of molecules can: ambient evidence is penalized accordingly.", UserWarning, stacklevel=5)
             fit = _fit_sample(blocks, line, state, singlet_w[a:b].double().clamp(min=1e-4), depth.clamp(min=1.0), theta, given, counted)
-            chance[s] = fit["chance"]
-            if float(fit["level"].sum()) > 0:
-                profile[s] = (fit["level"] / fit["level"].sum()).float()
-            soup_molecules[a:b] = torch.where(depth > 0, fit["soup"], torch.zeros_like(fit["soup"])).float()
-            endo_molecules[a:b] = (depth - soup_molecules[a:b].double()).clamp(min=0.0).float()
         for r0, r1, row, gene, x in mat.iter_row_range(a, b):
             kept = x.clone()
             for i in range(0, row.numel() * (fit is not None), CHUNK):
@@ -2295,14 +2304,41 @@ def remove_ambient_rna(
             else:
                 rows = row.long() + (r0 - a)
                 left += _added((b - a,), rows, kept.double() / phi[rows])
-            if output is not None:
-                output.write(r0, r1, row.numpy(), gene.numpy(), kept.numpy())
-            elif materialize_clean:
-                keep = kept > 0
-                r_np, g_np = row[keep].cpu().numpy(), active_idx_np[gene[keep].cpu().numpy()].astype(np.int32)
-                indptr = np.r_[0, np.cumsum(np.bincount(r_np, minlength=r1 - r0))]
-                parts.append(sp.csr_matrix((kept[keep].cpu().numpy(), g_np, indptr), shape=(r1 - r0, G_full)))
-        removed_share[a:b] = (1 - left / depth.clamp(min=1e-300)).clamp(0, 1).float() * (depth > 0)
+            if materialize_clean:
+                store(r0, r1, row, gene, kept)
+        found = dict(removed=(1 - left / depth.clamp(min=1e-300)).clamp(0, 1).float() * (depth > 0))
+        if fit is not None:
+            soup = torch.where(depth > 0, fit["soup"], torch.zeros_like(fit["soup"])).float()
+            found |= dict(chance=fit["chance"], soup=soup, endo=(depth - soup.double()).clamp(min=0.0).float())
+            if float(fit["level"].sum()) > 0:
+                found["profile"] = (fit["level"] / fit["level"].sum()).float()
+        return found
+
+    def apart(s: int) -> tuple[dict | None, list]:
+        """``clean_sample`` for a process of its own, which hands over everything as numpy arrays."""
+        blocks: list = []
+
+        def hold(r0: int, r1: int, row: Tensor, gene: Tensor, kept: Tensor) -> None:
+            keep = kept > 0
+            blocks.append((r0, r1, row[keep].numpy(), gene[keep].numpy(), kept[keep].numpy()))
+
+        found = clean_sample(s, hold)
+        return found and {k: v.numpy() if isinstance(v, Tensor) else v for k, v in found.items()}, blocks
+
+    side_by_side = sample_workers(S, mat) > 1
+    for s, (found, blocks) in enumerate(map_samples(apart if side_by_side else lambda s: (clean_sample(s, keep_block), []), S, mat)):
+        for r0, r1, *counts in blocks:
+            keep_block(r0, r1, *map(torch.from_numpy, counts))
+        if found is None:
+            continue
+        rows = slice(int(sample_starts[s]), int(sample_starts[s + 1]))
+        removed_share[rows] = torch.as_tensor(found["removed"], device=device)
+        if "chance" in found:
+            chance[s] = found["chance"]
+            soup_molecules[rows] = torch.as_tensor(found["soup"], device=device)
+            endo_molecules[rows] = torch.as_tensor(found["endo"], device=device)
+        if "profile" in found:
+            profile[s] = torch.as_tensor(found["profile"], device=device)
     clean = None
     if output is not None:
         clean = output.finish()
@@ -2348,7 +2384,7 @@ def decontaminate_ambient_spike_slab_streamed(
     active_idx_np: np.ndarray,
     empty_profile: np.ndarray | Tensor | None = None,
     materialize_clean: bool = True,
-    empties: np.ndarray | None = None,
+    empties: np.ndarray | list[np.ndarray | None] | None = None,
 ) -> dict:
     """Backward-compatible entry point delegating to ``remove_ambient_rna``."""
     del L_eff, G_act
