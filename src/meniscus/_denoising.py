@@ -418,7 +418,8 @@ def denoise_adaptive_manifold_eb_iter(
     with _cuda_deterministic_scope(device):
         P_1, _ = _build_loo_transition_operator(Z_emb, device)
     B_sp, C_sp, d = _build_reversible_factors(P_1, L_safe, ambient_fraction=ambient_fraction)
-    cg = max(16, min(4096, int(8_000_000 // max(N, 1))))
+    slab = 8_000_000 if device.type == "cuda" else 2_000_000  # values per block of genes, each solved by itself; a host block needs about 16 copies
+    cg = max(16, min(4096, slab // max(N, 1)))
     with _cuda_deterministic_scope(device):
         w_all = _compute_lomo_weights_streamed(X_sub_csr.tocsc(), B_sp, C_sp, d, device, chunk_genes=cg)
     X_sub_f64 = X_sub_csr.astype(np.float64)

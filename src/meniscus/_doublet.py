@@ -10,6 +10,7 @@ import torch
 from ._alignment import fast_kmeans_anchors
 from ._ambient import CHUNK, _unit, _added, _merge_from_counts_matrix, _segment_totals, _ordered_totals, _exact_counts, _row_totals
 from ._matrix import RowBlockMatrix, safe_multinomial
+from ._parallel import doublets_by_sample, sample_workers
 from ._spectral import project_anscombe_nb_frozen, _build_int32_csr_forward, _csr_mm
 
 
@@ -436,6 +437,7 @@ def _knn_log_density_ratio(
     use_ivf_above: int | None = None,
     obs_weights: torch.Tensor | None = None,
     ivf_index: dict | None = None,
+    syn_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Symmetric Gaussian-kernel k-NN log density ratio log(p_syn(x) / p_0(x)).
 
@@ -455,26 +457,31 @@ def _knn_log_density_ratio(
     sig = dists[:, k_eff // 2 : k_eff // 2 + 1].clamp(min=1e-4)
     kw = torch.exp(-0.5 * (dists / sig) ** 2)
     is_syn = (nbrs >= n_ref_obs).float()
+    if syn_weights is None:
+        n_eff_syn = float(max(n_syn, 1))
+        kw_syn = (kw * is_syn).sum(dim=1)
+    else:
+        n_eff_syn = float(syn_weights.sum().clamp(min=1.0).item())
+        w_syn_n = syn_weights[(nbrs - n_ref_obs).clamp(min=0, max=n_syn - 1)]
+        kw_syn = (kw * is_syn * w_syn_n).sum(dim=1)
     if obs_weights is None:
-        eps_obs = 0.5 * (float(n_ref_obs) / float(max(n_syn, 1)))
-        p_d = ((kw * is_syn).sum(dim=1) + 0.5) / (kw.sum(dim=1) + 0.5 + eps_obs)
-        r = (p_d / (1.0 - p_d).clamp(min=1e-6)) * (float(n_ref_obs) / float(max(n_syn, 1)))
+        n_eff_obs = float(max(n_ref_obs, 1))
+        kw_sng = (kw * (1.0 - is_syn)).sum(dim=1)
     else:
         n_eff_obs = float(obs_weights.sum().clamp(min=1.0).item())
         w_obs_n = obs_weights[nbrs.clamp(max=n_ref_obs - 1)]
-        kw_syn = (kw * is_syn).sum(dim=1)
         kw_sng = (kw * (1.0 - is_syn) * w_obs_n).sum(dim=1)
-        eps_obs = 0.5 * (n_eff_obs / float(max(n_syn, 1)))
-        r = ((kw_syn + 0.5) / (kw_sng + eps_obs).clamp(min=1e-6)) * (n_eff_obs / float(max(n_syn, 1)))
+    eps_obs = 0.5 * (n_eff_obs / n_eff_syn)
+    r = ((kw_syn + 0.5) / (kw_sng + eps_obs).clamp(min=1e-6)) * (n_eff_obs / n_eff_syn)
     return torch.log(r.clamp(min=1e-6, max=1e6))
 
-def _ratio_pair(obs, ref, synthetic, count, kc, pos, held, ivf, weights):
+def _ratio_pair(obs, ref, synthetic, count, kc, pos, held, ivf, weights, syn_weights=None):
     """Share only the reference index. Each query bank keeps its own probe groups."""
     index = None
     if obs.device.type == "cpu" and ivf is not None and len(ref) + len(synthetic) > ivf:
         index = build_ivf_index(torch.cat((ref, synthetic)))
-    measured = _knn_log_density_ratio(obs, ref, synthetic, kc, pos, ivf, weights, index)
-    generated = _knn_log_density_ratio(synthetic[:count], ref, synthetic, kc, held, ivf, weights, index)
+    measured = _knn_log_density_ratio(obs, ref, synthetic, kc, pos, ivf, weights, index, syn_weights=syn_weights)
+    generated = _knn_log_density_ratio(synthetic[:count], ref, synthetic, kc, held, ivf, weights, index, syn_weights=syn_weights)
     return measured, generated
 
 
@@ -1028,6 +1035,7 @@ def _calibrate_bls_in_support(
     w_het: float | None = None,
     r_obs_views_only: np.ndarray | None = None,
     observed_mass: np.ndarray | None = None,
+    syn_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     """Zero-interior Blanchard-Lee-Scott (2010) PU mixture-proportion calibration.
 
@@ -1043,6 +1051,7 @@ def _calibrate_bls_in_support(
         r_obs_views_only=r_obs_views_only,
         r_obs_tail=r_obs_raw,
         observed_mass=observed_mass,
+        syn_weights=syn_weights,
     )
 
 
@@ -1053,6 +1062,7 @@ def _calibrate_continuous_bls(
     r_obs_views_only: np.ndarray | None = None,
     r_obs_tail: np.ndarray | None = None,
     observed_mass: np.ndarray | None = None,
+    syn_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     """Continuous adaptive BLS calibration on r_post with smooth quadratic support regularization.
 
@@ -1074,7 +1084,7 @@ def _calibrate_continuous_bls(
     rt = ro if r_obs_tail is None else np.maximum(r_obs_tail.astype(np.float64), 0.0)
     rs = np.maximum(r_post_syn.astype(np.float64), 0.0)
     t_star = max(2.0, float(np.quantile(rs, 0.25)))
-    p_syn_ge = float((rs >= t_star).mean())
+    p_syn_ge = float((rs >= t_star).mean()) if syn_weights is None else float(np.average(rs >= t_star, weights=syn_weights))
     p_obs_ge = float((rt >= t_star).mean()) if observed_mass is None else float(np.average(rt >= t_star, weights=observed_mass))
     if p_syn_ge <= 0.0 or p_obs_ge <= 0.0:
         return np.zeros(no, dtype=np.float32), 0.0
@@ -1205,6 +1215,8 @@ def score_doublets_nb_pu(
     occupancy: torch.Tensor | None = None,
 ):
     """Per-capture-channel count-physics PU doublet scoring in strictly O(nnz)."""
+    if sample_workers(n_samples, mat) > 1:
+        return doublets_by_sample(score_doublets_nb_pu, mat, phi_s, spec_state, sample_starts, n_samples, G, n_passes=n_passes, seed=seed, occupancy=occupancy)
     device = mat.device
     Z_obs_all = spec_state["Z"]
     L_obs_all = spec_state["L"]
@@ -1324,7 +1336,14 @@ def score_doublets_nb_pu(
         # Per-pass synthetic budgets: compact warm-up on pass 1, full n_syn_full on final pass;
         # depth-thinned paired control capped at 12,000 for bounded thinning/projection cost.
 
-        # Deterministic micro-state partition of Z_b_ref for exact cross-state heterotypic parent sampling
+        # Unit-sphere coordinates for rare-pole-safe clustering (avoids ||Z|| ~ 1/sqrt(f_c) singleton shattering)
+        if int(Z_b.shape[1]) >= 2:
+            Z_unit_b = Z_b / Z_b.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            Z_unit_ref = Z_b_ref / Z_b_ref.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        else:
+            Z_unit_b = Z_b
+            Z_unit_ref = Z_b_ref
+        # Deterministic micro-state partition of Z_b_ref for exact cross-state importance-sampling proposal
         m_bal = min(max(int(Z_b_ref.shape[1]) + 2, 6), max(2, n_ref // 20))
         c_ref = fast_kmeans_anchors(Z_b_ref, m_bal, seed=seed)
         c_ord = torch.argsort(c_ref, stable=True)
@@ -1365,8 +1384,8 @@ def score_doublets_nb_pu(
                 # Zero thresholds: preserves ~99% natural pairing on balanced tissues while eliminating 96%^2 homotypic collapse!
                 cw = torch.zeros(m_bal, dtype=torch.float64, device=device)
                 cw.scatter_add_(0, c_ref, p_w.double())
-                if int((cw > 0.0).sum().item()) >= 2:
-                    p_hom_cur = float((cw * cw).sum().item())
+                p_hom_cur = float((cw * cw).sum().item())
+                if int((cw > 0.0).sum().item()) >= 2 and p_hom_cur < 1.0 - 1e-8:
                     alpha_cross = p_hom_cur * p_hom_cur
                     c1 = c_ref[p1_r]
                     off_p = cw[None, :].expand(m_bal, m_bal).clone()
@@ -1386,10 +1405,14 @@ def score_doublets_nb_pu(
                     tgt = c_base[c2] + u_in * c_tot[c2]
                     pos_in = torch.searchsorted(c_pref, tgt).clamp(min=c_starts[c2], max=(c_ends[c2] - 1).clamp_min(0))
                     p2g_r = c_ord[pos_in]
+                    # Exact Radon-Nikodym importance weight p_nat(c1, c2) / q(c1, c2) = cw[c2] / mix_p[c1, c2]
+                    syn_w = (cw[c2] / mix_p[c1, c2].clamp(min=1e-30)).float()
                 else:
                     p2g_r = safe_multinomial(p_w, n_syn, generator=gen) if mass_ref is None else _second_parent(w_ref, p1_r, gen)
+                    syn_w = None
             else:
                 p2g_r = safe_multinomial(p_w, n_syn, generator=gen) if mass_ref is None else _second_parent(w_ref, p1_r, gen)
+                syn_w = None
             if bool((p2g_r == p1_r).any().item()):
                 pos_w = torch.nonzero(p_w > 0.0, as_tuple=False).squeeze(1)
                 if pos_w.numel() >= 2:
@@ -1442,8 +1465,9 @@ def score_doublets_nb_pu(
             # unconditionally masks the thinned child Z_gt[i] of each synthetic parent pair.
             n_ge = min(n_thin, n_syn, 4000)
             ght_self = torch.arange(n_thin, n_thin + n_ge, dtype=torch.long, device=device)
-            s_ght_o = _knn_log_density_ratio(Z_b, Z_ht, Z_gt, kc_gh, None, use_ivf_above=ivf_thr)
-            s_ght_g_full = _knn_log_density_ratio(Z_syn_full[:n_ge], Z_ht, Z_gt, kc_gh, ght_self, use_ivf_above=ivf_thr)
+            sw_thin = None if syn_w is None else syn_w[:n_thin]
+            s_ght_o = _knn_log_density_ratio(Z_b, Z_ht, Z_gt, kc_gh, None, use_ivf_above=ivf_thr, syn_weights=sw_thin)
+            s_ght_g_full = _knn_log_density_ratio(Z_syn_full[:n_ge], Z_ht, Z_gt, kc_gh, ght_self, use_ivf_above=ivf_thr, syn_weights=sw_thin)
 
             # Paired homotypic-controlled heterotypic shrinkage estimated under matched unweighted Pass-1 sampling
             if it == 0:
@@ -1461,8 +1485,8 @@ def score_doublets_nb_pu(
                 Zo_sp = Z_sp_all[:n_ref]
                 Zg_sp = Z_sp_all[n_ref : n_ref + n_thin]
                 Zh_sp = Z_sp_all[n_ref + n_thin :]
-                sp_o_go = _knn_log_density_ratio(Zo_sp, Zo_sp, Zg_sp, kc_sp, sp_ref, use_ivf_above=ivf_thr, obs_weights=mass_ref).cpu().numpy()
-                sp_g_go = _knn_log_density_ratio(Zg_sp[:n_s_eval], Zo_sp, Zg_sp, kc_sp, syn_self, obs_weights=mass_ref).cpu().numpy()
+                sp_o_go = _knn_log_density_ratio(Zo_sp, Zo_sp, Zg_sp, kc_sp, sp_ref, use_ivf_above=ivf_thr, obs_weights=mass_ref, syn_weights=sw_thin).cpu().numpy()
+                sp_g_go = _knn_log_density_ratio(Zg_sp[:n_s_eval], Zo_sp, Zg_sp, kc_sp, syn_self, obs_weights=mass_ref, syn_weights=sw_thin).cpu().numpy()
                 sp_o_ho = _knn_log_density_ratio(Zo_sp, Zo_sp, Zh_sp, kc_sp, sp_ref, use_ivf_above=ivf_thr, obs_weights=mass_ref).cpu().numpy()
                 sp_h_ho = _knn_log_density_ratio(Zh_sp[:n_s_eval], Zo_sp, Zh_sp, kc_sp, syn_self, obs_weights=mass_ref).cpu().numpy()
                 if mass_ref is None:
@@ -1498,7 +1522,7 @@ def score_doublets_nb_pu(
                 w_core = (torch.sigmoid(-s_ght_o) * singlet_w_b).clamp(min=0.02)
                 if mass is not None:
                     w_core = (w_core * mass).float()
-                lin_pack = _fit_core_lineages(mat, phi_val, st, en, Z_b, G, s_ght_o, singlet_w_b, gen, seed=seed, mass=mass)
+                lin_pack = _fit_core_lineages(mat, phi_val, st, en, Z_unit_b, G, s_ght_o, singlet_w_b, gen, seed=seed, mass=mass)
                 llr_o = _eval_llr_stream(mat, phi_val, st, en, L_b, G, lin_pack, device, top_k=1)
                 cx_model = _fit_coexpr_exclusivity_stream(mat, phi_val, st, en, G, w_g, w_core, device, max_genes=500)
                 pmi_o = _eval_coexpr_exclusivity_stream(mat, phi_val, st, en, cx_model, device)
@@ -1597,8 +1621,8 @@ def score_doublets_nb_pu(
 
             ow_use = w_ref if (it > 0 or mass_ref is not None) else None
             syn_self_g = torch.arange(n_ref, n_ref + n_ge, dtype=torch.long, device=device)
-            sc_loc_o, sc_loc_g = _ratio_pair(U_loc_o, U_loc_ref, U_loc_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use)
-            sc_glb_o, sc_glb_g = _ratio_pair(U_glb_o, U_glb_ref, U_glb_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use)
+            sc_loc_o, sc_loc_g = _ratio_pair(U_loc_o, U_loc_ref, U_loc_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use, syn_weights=syn_w)
+            sc_glb_o, sc_glb_g = _ratio_pair(U_glb_o, U_glb_ref, U_glb_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use, syn_weights=syn_w)
 
             if mass is None:
                 Z_spu = _orth_unit_sphere(
@@ -1614,7 +1638,7 @@ def score_doublets_nb_pu(
             Z_spu_o = Z_spu[:Nb]
             Z_spu_g = Z_spu[Nb:]
             Z_spu_ref = Z_spu_o[ref_sub] if ref_sub is not None else Z_spu_o
-            sc_sp_o, sc_sp_g = _ratio_pair(Z_spu_o, Z_spu_ref, Z_spu_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use)
+            sc_sp_o, sc_sp_g = _ratio_pair(Z_spu_o, Z_spu_ref, Z_spu_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use, syn_weights=syn_w)
             del Z_spu, Z_spu_o, Z_spu_g, Z_spu_ref, U_loc_o, U_loc_g, U_loc_ref, U_glb_o, U_glb_g, U_glb_ref
 
             r_loc = torch.exp(sc_loc_o.clamp(-15.0, 15.0))
@@ -1637,11 +1661,12 @@ def score_doublets_nb_pu(
 
             if is_final_pass and n_rep > 1:
                 _rp_acc = r_post.double() if _rp_acc is None else (_rp_acc + r_post.double())
-                _rpg_list.append(r_post_g.detach())
+                _rpg_list.append((r_post_g.detach(), None if syn_w is None else syn_w[:n_ge].detach()))
                 if _step < n_warmup + n_rep - 1:
                     continue
                 r_post = (_rp_acc / float(n_rep)).float()
-                r_post_g = torch.cat(_rpg_list, dim=0)
+                r_post_g = torch.cat([x[0] for x in _rpg_list], dim=0)
+                sw_bls_cat = None if _rpg_list[0][1] is None else torch.cat([x[1] for x in _rpg_list], dim=0)
                 score_obs = torch.log(r_post.clamp(min=1e-6, max=1e6))
 
             r_obs_v = ((r_loc / c_loc + r_glb / c_glb + r_sp / c_sp) / 3.0).detach().cpu().numpy() if it == 0 else None
@@ -1654,6 +1679,7 @@ def score_doublets_nb_pu(
                 sep_sp=1.0,
                 w_het=w_het,
                 r_obs_views_only=r_obs_v,
+                syn_weights=(None if syn_w is None else ((sw_bls_cat if (is_final_pass and n_rep > 1) else syn_w[:n_ge]).detach().cpu().numpy())),
             )
             if not is_final_pass:
                 singlet_w_b = torch.as_tensor(1.0 - prob_b, dtype=torch.float32, device=device).clamp(min=0.05)

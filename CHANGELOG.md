@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.22.0 (2026-12-29)
+
+### First-Principles Rare-Cell-Type Doublet Cure (`_doublet.py`, zero new constants)
+- **Root cause fixed:** In unit-variance spectral coordinates `Z`, pure rare cell types (`1–2%` of cells) naturally carry `7x–16x` larger Euclidean norms (`||Z_rare|| ~ 1/sqrt(f_c)`) than bulk host lineages. Clustering `_fit_core_lineages` on raw Euclidean `Z` shattered rare poles, and drawing cross-cluster synthetic pairs under `m_bal` without importance weights inflated synthetic `(host + rare)` doublet density on pure rare singlets by `5x–13x`.
+- **Unified mathematical fix:** `_fit_core_lineages` now clusters on unit-sphere directions (`Z_unit = Z / ||Z||` for `K >= 2`), while `m_bal` keeps its cross-cluster proposal on `Z` paired with exact Radon-Nikodym importance weights `w_syn = cw[c2] / mix_p[c1, c2]` (`E_q[w_syn] = 1` identically) in `_knn_log_density_ratio` and `_calibrate_continuous_bls`.
+- **Paired real-data verification (`v0.21.0 -> v0.22.0`, exact locked R2 SHA):**
+  - `SRR24042892` pure rare lung ciliated cells falsely flagged: **`100.0% (24/24) -> 0.0% (0/24)`**
+  - `SRR38212701` pure rare microglia-cohort T / B cells falsely flagged: **`94.44% (17/18) -> 0.0% (0/18)`** and **`30.0% (6/20) -> 0.0% (0/20)`**
+  - `SRR38212705` pure rare T cells falsely flagged: **`100.0% (11/11) -> 9.09% (1/11)`**
+  - `SRR32922138` positive-control true heterotypic T+microglia doublets detected: **`63.41% (227/358) -> 65.92% (236/358)`** (pure T FP `1.72% -> 0.86%`)
+  - Open doublet benchmarks (preserving exact `v0.21.0` cohort sets): same-species 4-cohort mean F1 **`0.4509 -> 0.4527` (`+0.18 pp`)**, barnyard 4-cohort mean F1 `0.9168 -> 0.9143`, open 8-cohort mean F1 `0.6839 -> 0.6835`; `stoeckius_cbmc` eliminates **`16 -> 0`** pure mouse false positives while restoring detection of genuine human+human doublets (species-only ground truth moves `all_15` mean F1 `0.5699 -> 0.5491`, AUPRC `0.6482 -> 0.6295`); all 5 null classes remain at `0` false calls.
+
+### Production Multi-Lane, Empty-Droplet, Streaming, & 10x Workflow Upgrades
+- **Per-lane `empty_adata` matching & gene alignment:** Each sample lane in `empty_adata` (matched by `sample_key`, aligned by Ensembl `gene_id` / `var_names` with duplicate-symbol safety) cleans strictly its own soup; lanes lacking empty barcodes warn and fall back cleanly to de novo estimation.
+- **Automatic empty-droplet detection & decontamination on unfiltered matrices:** When an unfiltered matrix carries `>= 10` detected empty droplets and no external `empty_adata`/`empty_profile` is supplied, Meniscus automatically uses those detected empty droplets for ambient decontamination and exposes boolean `obs['meniscus_is_empty']` (verified `0` false empty warnings across all `12/12` clean tissues; on `+40k` unfiltered cohorts: `gse152981_hto` F1 **`0.3927 -> 0.3982`**, `pbmc-ch` F1 **`0.5778 -> 0.5805`**, `sc3` recall **`96.98% -> 97.79%`**, F1 `0.9103 -> 0.8983`).
+- **Exact integer count rounding (`round_counts=True`):** Deterministic stochastic rounding (`int32`) preserving exact per-cell expected counts and reproducibility for downstream integer-count tools (DESeq2, edgeR, scVI).
+- **CPU thread control, multi-lane process parallelism, & L3-cache tiling (`_parallel.py`, `_ambient.py`):** New `Meniscus(n_threads=...)` and CLI `--threads` option run multi-sample occupancy, doublet, and ambient stages across bounded worker processes; a `256`-gene CPU cache tile in `_ambient.py` (zero mathematical change, GPU unchanged) cuts `119k` 8-channel CPU wall time by **`33.5%` (`2064.88s -> 1373.89s`)**, reduces `300k` 1-channel CPU peak RSS **`10.05 -> 9.04 GiB`**, achieves **`2.30x`** `32`-lane speedup (`n_threads=60 vs 4`, `919.76s -> 399.67s`), clamps CPU thread budgets to `OMP_THREAD_LIMIT` when set (preventing PyTorch `torch.sparse.mm` silent row-zeroing on capped HPC/SLURM nodes), and holds `100k x 5k` CLI `--denoise` streaming peak RSS to **`1435.8 MiB` (`1.40 GiB`)**.
+- **Direct 10x Cell Ranger & backed `.h5ad` parity + clean CLI `--denoise` overwrite + provenance:** Accepts Cell Ranger MEX folders (`matrix.mtx[.gz]`) and `.h5` files directly alongside `.h5ad` and `.pbx`; backed `.h5ad` fits match in-memory results with clean `write_h5ad()` round-trip safety; `meniscus --denoise` safely overwrites pre-existing `layers["meniscus_denoised"]`; carries upstream Vernier provenance hashes forward cleanly.
+- **Reproducibility & citation:** Added standalone `benchmarks/reproduce.py` (`--quick` verified `exit 0` across all 5 null classes + planted recovery + `transform`/`save`/`load` parity) and updated `CITATION.cff` / `README.md` with corresponding author `OpenEvidence`.
+
 All notable changes to Meniscus (`meniscus-sc`), in reverse chronological order.
 
 ## [0.21.0] - 2026-12-29

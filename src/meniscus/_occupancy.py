@@ -8,6 +8,7 @@ import torch
 from scipy.special import expit, gammainc
 
 from ._matrix import RowBlockMatrix
+from ._parallel import map_samples
 
 
 def _log_rising(a: torch.Tensor, k: torch.Tensor, *, moments: bool = False):
@@ -323,10 +324,9 @@ def estimate_sample_occupancy_blocks(
     n = int(sample_starts[-1])
     w_all = np.ones(n, dtype=np.float64)
     max_ev = -math.inf
-    for s in range(n_samples):
-        st, en = int(sample_starts[s]), int(sample_starts[s + 1])
-        w_s, ev_s = _estimate_range_occupancy(mat, st, en, G)
-        w_all[st:en] = w_s
+    work = lambda s: _estimate_range_occupancy(mat, int(sample_starts[s]), int(sample_starts[s + 1]), G)
+    for s, (w_s, ev_s) in enumerate(map_samples(work, n_samples, mat)):
+        w_all[int(sample_starts[s]) : int(sample_starts[s + 1])] = w_s
         if ev_s > max_ev:
             max_ev = ev_s
     return w_all, max_ev
