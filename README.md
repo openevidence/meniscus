@@ -2,7 +2,7 @@
 
 Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
 
-**One count-physics model that replaces four separate single-cell RNA-seq preprocessing tools, with zero tuning knobs.**
+**One count model for four single-cell RNA-seq preprocessing tasks: ambient RNA, doublets, a depth-corrected embedding with batch alignment, and denoising. Zero tuning knobs.**
 
 https://github.com/user-attachments/assets/2ae559bc-5c40-446b-aaaa-2be35377599a
 
@@ -11,18 +11,24 @@ https://github.com/user-attachments/assets/2ae559bc-5c40-446b-aaaa-2be35377599a
 Standard single-cell pipelines chain together separate tools for ambient RNA removal, doublet detection, normalization with PCA, and batch integration or denoising. Each step has its own settings and passes its errors to the next step. Meniscus runs all four tasks inside one statistical count model on raw UMI counts.
 
 <p align="center">
-  <img src="figures/fig1_architecture_and_scaling.png" alt="Four separate preprocessing tools on top, and the single Meniscus model that replaces them below" width="100%">
+  <img src="https://raw.githubusercontent.com/openevidence/meniscus/main/figures/fig1_architecture_and_scaling.png" alt="Four separate preprocessing tools on top, and the single Meniscus model that covers their tasks below" width="100%">
 </p>
 
 ## Installation
 
-Install the pure-Python package from PyPI:
+Install from PyPI, with support for `AnnData` and `.h5ad` files:
 
 ```bash
-pip install meniscus-sc
+pip install 'meniscus-sc[anndata]'
 ```
 
-Meniscus runs on PyTorch (CPU or CUDA) and accepts `AnnData`, NumPy or SciPy sparse matrices, `.h5ad` files, 10x Cell Ranger folders and `.h5` files, and Panbiota `.pbx` archives (local paths or `https://` URLs) with no extra required dependencies.
+On Linux this also brings PyTorch for NVIDIA graphics cards, 5.8 GiB in all. On a computer without one, the processor-only PyTorch takes 1.4 GiB:
+
+```bash
+pip install --extra-index-url https://download.pytorch.org/whl/cpu torch 'meniscus-sc[anndata]'
+```
+
+Meniscus runs on PyTorch (CPU or CUDA) and accepts `AnnData`, NumPy or SciPy sparse matrices, `.h5ad` files, 10x Cell Ranger folders and `.h5` files, and Panbiota `.pbx` archives (local paths or `https://` URLs). `AnnData`, `.h5ad`, 10x `.h5` files and the command line need the `anndata` extra; plain `pip install meniscus-sc` is enough for NumPy and SciPy matrices.
 
 ## Quick Start
 
@@ -65,7 +71,7 @@ Empty droplets show what the ambient RNA is made of. Pass them as `empty_adata`,
 The figure shows doublet detection, ambient RNA removal, the influence of sequencing depth, batch integration, and time and memory. All results are from the current version.
 
 <p align="center">
-  <img src="figures/fig_benchmarks.png" alt="Meniscus benchmark overview across doublets, ambient RNA removal, depth invariance, integration, and memory scaling" width="100%">
+  <img src="https://raw.githubusercontent.com/openevidence/meniscus/main/figures/fig_benchmarks.png" alt="Meniscus benchmark overview across doublets, ambient RNA removal, depth invariance, integration, and memory scaling" width="100%">
 </p>
 
 - **Doublet detection:** Across fifteen real datasets with known doublets, Meniscus averages 0.846 AUROC, 0.627 AUPRC and 0.545 F1 at its automatic threshold. Among cells known to be single it calls 0 doublets in Human–mouse 12k and 13 in Human–mouse 10k. A rerun with the same seed gives the same calls.
@@ -84,19 +90,24 @@ Meniscus fits a single Negative Binomial count model directly to raw molecules i
 - **Raw counts work best:** Meniscus expects raw integer UMI counts. If you pass log-normalized, scaled, or binary matrices, Meniscus emits a warning and protects your data against false edits, though count-physics separation is weaker than on raw counts.
 - **Conservative ambient removal:** When a gene is broadly shared across all cell types, Meniscus preserves native counts rather than guessing, so `meniscus_ambient_fraction` reports the conservatively removed count share rather than total soup share.
 - **Deep full-length counts:** On Smart-seq2 muscle, Meniscus keeps components that no cell-type label explains, and its integration score there is well below that of Harmony.
+- **Continuous development:** Cells on the way between two cell types can look like doublets of both. In simulated paths without any doublet, 9% to 13% of cells were called. Check the calls along a trajectory before you drop them.
+- **Cells of equal depth:** Ambient RNA is told from native RNA by how counts grow with depth. Where all cells have nearly the same depth (a spread of 5% or less, as after downsampling), none is removed, even with empty droplets.
 - **Homotypic doublets:** Like all expression-based methods, Meniscus detects doublets formed from distinct cell states and cannot identify two identical cells from expression alone.
 
 ## Reproduce
 
 ```bash
-python3 benchmarks/reproduce.py --quick                  # self-contained 5-null & invariance check
-python3 benchmarks/reproduce.py --all --data-dir ./data  # full public 10x / GEO / Zenodo suite
+python3 benchmarks/reproduce_public.py --quick --device cpu  # simulated data only, needs no AnnData
+python3 benchmarks/reproduce_public.py --public-10x          # also a public 10x human-mouse mixture
+python3 benchmarks/reproduce.py --all --data-dir ./data      # Meniscus on six public 10x datasets
 ```
+
+[`reproduce_public.py`](https://github.com/openevidence/meniscus/blob/main/benchmarks/reproduce_public.py) checks simulated noise, planted ambient RNA and doublets, and repeatability, and exits with an error if one fails.
 
 ## Citation and License
 
-- Full release notes and version-by-version benchmark tables live in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/openevidence/meniscus/releases).
-- License: [MIT](LICENSE) (`Copyright (c) 2026 Alexander Tarashansky, OpenEvidence`).
+- Full release notes and version-by-version benchmark tables live in [CHANGELOG.md](https://github.com/openevidence/meniscus/blob/main/CHANGELOG.md) and [GitHub Releases](https://github.com/openevidence/meniscus/releases).
+- License: [MIT](https://github.com/openevidence/meniscus/blob/main/LICENSE) (`Copyright (c) 2026 Alexander Tarashansky, OpenEvidence`).
 
 ```bibtex
 @software{tarashansky2026meniscus,

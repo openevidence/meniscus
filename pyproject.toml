@@ -26,6 +26,11 @@ dependencies = [
   "torch>=2.1",
 ]
 
+[project.urls]
+Homepage = "https://github.com/openevidence/meniscus"
+Repository = "https://github.com/openevidence/meniscus"
+Issues = "https://github.com/openevidence/meniscus/issues"
+
 [project.scripts]
 meniscus = "meniscus.cli:main"
 
