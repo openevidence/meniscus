@@ -22,33 +22,20 @@ def test_exact_gram_variance_zero_spurious_on_dense_iid_null():
     assert int(out["K_star"]) == 0, f"Expected K_star=0 on dense iid offset_0.25 null, got {out['K_star']}"
 
 
-def test_klratio_atlas_scale_nb_likelihood_finite_and_accurate():
-    """Minority-weight Bernoulli-KL _likelihood remains finite and accurate at atlas count scale and edge inputs."""
-    y = torch.tensor([3.0e8, 0.0, 1.5e7, 1.0e10], dtype=torch.float32)
-    mean = torch.tensor([2.5e8, 10.0, 1.6e7, 0.9e10], dtype=torch.float32)
-    size = torch.tensor([12.7, 5.0, 20.0, 8.0], dtype=torch.float32)
-    step = torch.where(y > 0, torch.log((mean / y.clamp(min=1.0)).clamp(min=1e-30)), torch.zeros_like(y))
-    out = amb._likelihood(y, step, mean, size)
-    assert torch.isfinite(out).all().item(), f"Non-finite _likelihood at atlas count scale: {out}"
-    # Verify exact float64 reference agreement
-    y64, m64, s64 = y.double(), mean.double(), size.double()
-    below_ref = torch.where(
-        y64 > 0,
-        y64 * torch.log((m64 / y64.clamp(min=1.0)).clamp(min=1e-30))
-        + (y64 + s64) * torch.log(((y64 + s64) / (m64 + s64)).clamp(min=1e-30)),
-        -s64 * torch.log1p(m64 / s64),
-    )
-    ref = torch.exp(below_ref) * torch.sqrt((1.0 + y64 * amb.EXACT ** 2) / (1.0 + y64 / s64))
-    rel_err = float(((out.double() - ref).abs() / ref.abs().clamp(min=1e-12)).max().item())
-    assert rel_err < 1e-3, f"Relative error too high vs float64 NB likelihood: {rel_err:.3e}"
-    # Edge inputs: +-inf / NaN step, zero count
-    edge_out = amb._likelihood(
-        torch.tensor([10.0, 10.0, 10.0, 0.0], dtype=torch.float32),
-        torch.tensor([math.inf, -math.inf, math.nan, 0.0], dtype=torch.float32),
-        torch.tensor([10.0, 10.0, 10.0, 10.0], dtype=torch.float32),
-        torch.tensor([5.0, 5.0, 5.0, 5.0], dtype=torch.float32),
-    )
-    assert torch.isfinite(edge_out).all().item(), f"Non-finite _likelihood on edge steps: {edge_out}"
+def test_ambient_counts_of_an_atlas_are_finite_and_accurate():
+    """Types with 1e10 counts, as those of an atlas: the soup among them is found and removed, and nothing overflows."""
+    rng, n, G = np.random.default_rng(813), 300, 200
+    P = rng.gamma(1.0, 1.0, (3, G))
+    for c in range(3):
+        P[c, 20 * c:20 * (c + 1)] = 0.0
+    P /= P.sum(1, keepdims=True)
+    c, depth = np.arange(n) % 3, 1e8 * rng.lognormal(0.0, 0.4, n)
+    own = depth[:, None] * P[c] * rng.gamma(400.0, 1 / 400.0, (n, G))
+    X = np.round(own + (5e6 * rng.lognormal(0.0, 0.1, n))[:, None] * P.mean(0)).astype(np.float32)
+    clean = Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix(X))["X_clean"].toarray()
+    not_made = P[c] == 0
+    assert np.isfinite(clean).all()
+    assert clean[not_made].sum() < 0.1 * X[not_made].sum() and clean[~not_made].sum() > 0.98 * own[~not_made].sum()
 
 
 def test_row_median_bit_exact_and_torch_version_ge(monkeypatch):

@@ -162,7 +162,7 @@ def test_summarise_empties_detects_bursty_empty_droplets():
     X_hom = sp.csr_matrix(np.tile((np.arange(1, G + 1, dtype=np.float32) % 3) + 1.0, (100, 1)))
     ad_hom = ad.AnnData(X=X_hom); ad_hom.var_names = var_names
     s_hom = _summarise_empty_droplets(ad_cell, ad_hom, cell_totals, torch.device("cpu"))
-    assert s_hom.shape == (2, G)
+    assert s_hom.shape == (3, G)
     np.testing.assert_allclose(s_hom[0], np.asarray(X_hom.sum(axis=0)).ravel(), rtol=1e-6)
     np.testing.assert_allclose(s_hom[1], np.asarray(X_hom.multiply(X_hom).sum(axis=0)).ravel(), rtol=1e-6)
 
@@ -379,4 +379,4 @@ def test_fit_transform_wires_empty_sd_frac_and_keeps_z_snr_for_doublets(monkeypa
     m.fit_transform(ad_c, empty_adata=ad_e, copy=True)
     assert seen.get("dbl_emb_mode") == "asinh_pearson"
     assert m.spec_state_.get("emb_mode") == "rate_log1p"
-    assert seen.get("empties") is not None and seen["empties"].shape[-2] == 2
+    assert seen.get("empties") is not None and seen["empties"].shape[-2] == 3

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Callable
+
 import numpy as np
 import torch
 
-from ._alignment import fast_kmeans_anchors
-from ._ambient import CHUNK, _unit, _added, _merge_from_counts_matrix, _segment_totals, _ordered_totals, _exact_counts, _row_totals
-from ._matrix import RowBlockMatrix, safe_multinomial
+from ._alignment import fast_kmeans_anchors, micro_states
+from ._ambient import CHUNK, _unit, _added, _segment_totals, _ordered_totals, _exact_counts, _row_totals
+from ._lineages import merged_lineages, no_bridges
+from ._matrix import RowBlockMatrix, release_memory, safe_multinomial
 from ._parallel import doublets_by_sample, sample_workers
 from ._spectral import project_anscombe_nb_frozen, _build_int32_csr_forward, _csr_mm
 
@@ -211,6 +214,29 @@ def _gpu_batched_knn_ivf(
     return dists_out, idx_out
 
 
+_KDTREE_DIMS = 12                # up to so many dimensions a k-d tree finds the exact neighbours on a processor sooner than cell lists find most of them
+
+
+def _by_kdtree(X: torch.Tensor) -> bool:
+    """Whether neighbours in a large reference are looked up in a k-d tree: exact, for few dimensions and on a processor."""
+    return X.device.type == "cpu" and X.shape[1] <= _KDTREE_DIMS
+
+
+def _kdtree_knn(X_query: torch.Tensor, X_ref: torch.Tensor, k: int, self_ref_pos: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact L2 k-NN by a k-d tree; the query's own row in the reference (``self_ref_pos``, -1: none) is left out."""
+    from scipy.spatial import cKDTree
+
+    points, queries = (np.ascontiguousarray(x.detach().numpy(), dtype=np.float64) for x in (X_ref, X_query))
+    more = int(self_ref_pos is not None)
+    k = max(1, min(k, len(points) - more))
+    found = cKDTree(points).query(queries, k=np.arange(1, min(k + more, len(points)) + 1), workers=torch.get_num_threads())
+    dist, at = found
+    if more:
+        others = np.argsort(at == self_ref_pos.numpy()[:, None], axis=1, kind="stable")[:, :k]          # the row itself goes last, all others keep their order
+        dist, at = np.take_along_axis(dist, others, 1), np.take_along_axis(at, others, 1)
+    return torch.from_numpy(dist.astype(np.float32)), torch.from_numpy(at.astype(np.int64))
+
+
 def gpu_batched_knn(
     X_query: torch.Tensor,
     X_ref: torch.Tensor,
@@ -401,59 +427,62 @@ def _binomial_thin_synthetic_coo(
     return _binomial_thin_to_targets(r_syn, c_syn, v_syn, n_syn, L_obs[idx_t], gen)
 
 
+def _sphere_law(Z: torch.Tensor, L: torch.Tensor, mass: torch.Tensor | None = None) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """What takes from coordinates all that 1, sqrt(depth) and log(depth) explain in these droplets, and puts them on the unit sphere.
+
+    ``mass``: how much every droplet counts. With one coordinate there is no sphere, and it is scaled to a mean square of 1.
+    """
+    w = Z.new_ones(len(Z), dtype=torch.float64) if mass is None else mass.double()
+    r = w.sqrt()[:, None]
+    terms = lambda L_: (lambda u: torch.stack((u.sqrt(), u.log()), dim=1))(L_.double().clamp(min=1.0))
+    A = terms(L)
+    centre = _mean_measure(A, w)
+    scale = _mean_measure((A - centre).square(), w).sqrt().clamp_min(1e-4)
+    basis = lambda L_: torch.cat((torch.ones((len(L_), 1), dtype=torch.float64, device=L_.device), (terms(L_) - centre) / scale), dim=1)
+    P, s, V = torch.linalg.svd(basis(L) * r, full_matrices=False)
+    take = s > (1e-10 * s[0].clamp(min=1.0))
+    fixed = (V[take].T / s[take]) @ (P[:, take].T @ (r * Z.double()))
+    rest = lambda Z_, L_: (Z_.double() - basis(L_) @ fixed).to(Z.dtype)
+    if Z.shape[1] == 1:
+        size = _mean_measure(rest(Z, L).square(), w).sqrt().clamp_min(1e-6)
+        return lambda Z_, L_: rest(Z_, L_) / size
+    return lambda Z_, L_: (lambda Q: Q / Q.norm(dim=1, keepdim=True).clamp(min=1e-6))(rest(Z_, L_))
+
+
 def _orth_unit_sphere(Z: torch.Tensor, L: torch.Tensor) -> torch.Tensor:
-    """Orthogonalize Z against span{1, sqrt(L), log(L)} via rank-aware float64 SVD and project onto S^{K-1}."""
-    N = Z.shape[0]
-    L64 = L.to(dtype=torch.float64).clamp(min=1.0)
-    ones = torch.ones((N, 1), dtype=torch.float64, device=Z.device)
-    sL = torch.sqrt(L64)[:, None]
-    lL = torch.log(L64)[:, None]
-    B = torch.cat(
-        [
-            ones,
-            (sL - sL.mean()) / sL.std().clamp(min=1e-4),
-            (lL - lL.mean()) / lL.std().clamp(min=1e-4),
-        ],
-        dim=1,
-    )
-    U, S, _ = torch.linalg.svd(B, full_matrices=False)
-    Ur = U[:, S > (1e-10 * S[0].clamp(min=1.0))]
-    Z64 = Z.to(dtype=torch.float64)
-    Zo = (Z64 - Ur @ (Ur.T @ Z64)).to(dtype=Z.dtype)
-    if Zo.shape[1] == 1:
-        return Zo / Zo.square().mean(dim=0, keepdim=True).sqrt().clamp(min=1e-6)
-    return Zo / Zo.norm(dim=1, keepdim=True).clamp(min=1e-6)
+    """These droplets by the law that is learned from them."""
+    return _sphere_law(Z, L)(Z, L)
 
 
 _PASS2_MC_REPS = 8
+_BANK_TILE = 40_000             # synthetic doublets whose counts are held at once
 
 
-def _knn_log_density_ratio(
-    U_query: torch.Tensor,
-    U_obs_ref: torch.Tensor,
-    U_syn: torch.Tensor,
-    k_comb: int,
-    self_ref_pos: torch.Tensor | None,
-    use_ivf_above: int | None = None,
-    obs_weights: torch.Tensor | None = None,
-    ivf_index: dict | None = None,
-    syn_weights: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Symmetric Gaussian-kernel k-NN log density ratio log(p_syn(x) / p_0(x)).
+def _neighbours(query: torch.Tensor, ref: torch.Tensor, k: int, own: torch.Tensor | None = None, large: int | None = None, index: dict | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ``k`` nearest in ``ref`` (all, if there are fewer), without the query's own row in it (``own``); in more than ``large``: by an index, or by a k-d tree."""
+    k = max(1, min(k, len(ref) - (own is not None), len(ref)))
+    if large is not None and len(ref) > large and _by_kdtree(ref):
+        return _kdtree_knn(query, ref, k, own)
+    if large is not None:
+        return gpu_batched_knn(query, ref, k=k, self_ref_pos=own, use_ivf_above=large, ivf_index=index)
+    return _gpu_batched_knn_exact(query, ref, k=k, self_ref_pos=own)
 
-    When ``obs_weights`` (singlet posterior weights) are supplied on Pass 2, the
-    denominator estimates the deconvolved singlet density ``p_0(x)`` rather than
-    the contaminated observed mixture ``p_obs(x)``.
+
+def _nearest_of_both(among: tuple[torch.Tensor, torch.Tensor], synthetic: tuple[torch.Tensor, torch.Tensor], n_ref: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ``k`` nearest of neighbours that were looked up among droplets and among synthetic doublets, which count on from ``n_ref``."""
+    dist = torch.cat((among[0], synthetic[0]), dim=1)
+    dist, at = torch.sort(dist, dim=1, stable=True)
+    k = min(k, dist.shape[1])
+    return dist[:, :k], torch.cat((among[1].long(), synthetic[1] + n_ref), dim=1).gather(1, at[:, :k])
+
+
+def _log_ratio(dists: torch.Tensor, nbrs: torch.Tensor, n_ref_obs: int, n_syn: int, obs_weights: torch.Tensor | None = None, syn_weights: torch.Tensor | None = None) -> torch.Tensor:
+    """Symmetric Gaussian-kernel k-NN log density ratio log(p_syn(x) / p_0(x)), given the nearest of all.
+
+    With ``obs_weights`` (how likely every droplet is one cell) the denominator is the density of single cells p_0(x)
+    rather than that of all droplets.
     """
-    n_ref_obs = U_obs_ref.shape[0]
-    n_syn = U_syn.shape[0]
-    U_all = torch.cat([U_obs_ref, U_syn], dim=0)
-    k_eff = min(k_comb, U_all.shape[0] - (1 if self_ref_pos is not None else 0))
-    k_eff = max(1, min(k_eff, U_all.shape[0]))
-    if use_ivf_above is not None:
-        dists, nbrs = gpu_batched_knn(U_query, U_all, k=k_eff, self_ref_pos=self_ref_pos, use_ivf_above=use_ivf_above, ivf_index=ivf_index)
-    else:
-        dists, nbrs = _gpu_batched_knn_exact(U_query, U_all, k=k_eff, self_ref_pos=self_ref_pos)
+    k_eff = dists.shape[1]
     sig = dists[:, k_eff // 2 : k_eff // 2 + 1].clamp(min=1e-4)
     kw = torch.exp(-0.5 * (dists / sig) ** 2)
     is_syn = (nbrs >= n_ref_obs).float()
@@ -475,14 +504,77 @@ def _knn_log_density_ratio(
     r = ((kw_syn + 0.5) / (kw_sng + eps_obs).clamp(min=1e-6)) * (n_eff_obs / n_eff_syn)
     return torch.log(r.clamp(min=1e-6, max=1e6))
 
-def _ratio_pair(obs, ref, synthetic, count, kc, pos, held, ivf, weights, syn_weights=None):
-    """Share only the reference index. Each query bank keeps its own probe groups."""
-    index = None
-    if obs.device.type == "cpu" and ivf is not None and len(ref) + len(synthetic) > ivf:
-        index = build_ivf_index(torch.cat((ref, synthetic)))
-    measured = _knn_log_density_ratio(obs, ref, synthetic, kc, pos, ivf, weights, index, syn_weights=syn_weights)
-    generated = _knn_log_density_ratio(synthetic[:count], ref, synthetic, kc, held, ivf, weights, index, syn_weights=syn_weights)
-    return measured, generated
+
+def _knn_log_density_ratio(
+    U_query: torch.Tensor,
+    U_obs_ref: torch.Tensor,
+    U_syn: torch.Tensor,
+    k_comb: int,
+    self_ref_pos: torch.Tensor | None,
+    use_ivf_above: int | None = None,
+    obs_weights: torch.Tensor | None = None,
+    syn_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``_log_ratio`` of a query, whose neighbours are looked up."""
+    dists, nbrs = _neighbours(U_query, torch.cat([U_obs_ref, U_syn], dim=0), k_comb, self_ref_pos, use_ivf_above)
+    return _log_ratio(dists, nbrs, len(U_obs_ref), len(U_syn), obs_weights, syn_weights)
+
+
+def _ratio_pair(obs, ref, synthetic, count, kc, pos, ivf, weights, syn_weights=None, known=None):
+    """The ratio at every droplet, and at the first ``count`` synthetic doublets.
+
+    ``known``: a dict that keeps what the droplets are to each other, for the next synthetic bank in the same coordinates.
+    """
+    known = {} if known is None else known
+    if "among" not in known:
+        known["index"] = build_ivf_index(ref) if ivf is not None and len(ref) > ivf and not _by_kdtree(ref) else None
+        dist, at = _neighbours(obs, ref, kc, pos, ivf, known["index"])
+        known["among"] = dist, at.to(torch.int32)
+    index = build_ivf_index(synthetic) if ivf is not None and len(synthetic) > ivf and not _by_kdtree(synthetic) else None
+    own = torch.arange(count, device=obs.device)
+    measured = _nearest_of_both(known["among"], _neighbours(obs, synthetic, kc, None, ivf, index), len(ref), kc)
+    generated = _nearest_of_both(_neighbours(synthetic[:count], ref, kc, None, ivf, known["index"]), _neighbours(synthetic[:count], synthetic, kc, own, ivf, index), len(ref), kc)
+    return tuple(_log_ratio(*found, len(ref), len(synthetic), weights, syn_weights) for found in (measured, generated))
+
+
+def _nested_budgets(natural: np.ndarray, sizes: list[int]) -> list[np.ndarray]:
+    """How many of the first so many synthetic doublets (``sizes``, rising) get their first parent from every state.
+
+    ``natural``: how many each state would get of the full set, two for every droplet. A bank that is smaller thins the
+    states that have most, all to the same level, and leaves the others all that the full set would give them: a rare
+    cell type loses nothing to a bank of bounded size. The first of the banks is a natural sample, and every bank
+    contains those before it.
+    """
+    held = natural * min(1.0, sizes[0] / natural.sum())
+    budgets = [held]
+    for size in sizes[1:]:
+        if size >= natural.sum():
+            held = natural
+        else:                                                                  # the level at which sum(clip(level, held, natural)) = size; the sum is linear between these points
+            level = np.unique(np.concatenate([held, natural]))
+            held = np.clip(np.interp(size, [np.clip(v, held, natural).sum() for v in level], level), held, natural)
+        budgets.append(held)
+    return budgets
+
+
+def _first_parents(p_w: torch.Tensor, state: torch.Tensor, cw: torch.Tensor, full: int, sizes: list[int], gen: torch.Generator) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
+    """First parents of the synthetic doublets, and for each of the nested banks (``sizes``) the exact weight of every state in it: its natural share over its share of the bank (None: it is a natural sample)."""
+    share = cw.cpu().numpy() / float(cw.sum())
+    if all(size in (sizes[0], full) for size in sizes):
+        return safe_multinomial(p_w, sizes[-1], generator=gen), [None] * len(sizes)
+    budgets, parents, before, first = _nested_budgets(full * share, sizes), [], 0.0, 0
+    weights = [None if np.allclose(held, size * share, rtol=1e-9) else torch.as_tensor(np.divide(size * share, held, out=np.ones_like(share), where=held > 0), dtype=torch.float32, device=p_w.device) for size, held in zip(sizes, budgets)]
+    for size, held in zip(sizes, budgets):
+        if size > first:
+            more = np.divide((held - before).clip(min=0), share, out=np.zeros_like(share), where=share > 0)
+            parents.append(safe_multinomial(p_w * torch.as_tensor(more / more.max(), dtype=p_w.dtype, device=p_w.device)[state], size - first, generator=gen))
+        before, first = held, size
+    return torch.cat(parents), weights
+
+
+def _spread(x: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
+    """Standard deviation of values that count by their ``weight``."""
+    return x.std() if weight is None else _mean_measure((x - _mean_measure(x, weight)) ** 2, weight).sqrt()
 
 
 def _effective_axis_sd(Z_centered: torch.Tensor, mass: torch.Tensor | None = None) -> float:
@@ -555,15 +647,20 @@ def _lineage_counts(rl, cl, vl, phi, weights, groups, n_groups, genes):
     return _parts_sum(n_groups * genes, pieces, vl.device).view(n_groups, genes)
 
 
-def _detected_counts(rl, cl, vl, threshold, weights, genes):
+def _detected_counts(rl, cl, vl, threshold, weights, genes, groups=None, n_groups=1):
+    """Droplets that show each gene, by their weight: all together [genes], or those of every group (-1: of none) [groups, genes]."""
     def pieces():
         for part in _runs(len(vl)):
             take = torch.nonzero(vl[part] >= threshold, as_tuple=True)[0]
-            yield cl[part][take], weights[rl[part][take].long()]
+            row, gene = rl[part][take].long(), cl[part][take].long()
+            if groups is None:
+                yield gene, weights[row]
+            else:
+                held = groups[row] >= 0
+                yield groups[row[held]] * genes + gene[held], weights[row[held]]
 
-    return _parts_sum(genes, pieces, vl.device)
-
-
+    total = _parts_sum(n_groups * genes, pieces, vl.device)
+    return total if groups is None else total.view(n_groups, genes)
 
 
 def _occupied(r, v, n, threshold):
@@ -596,6 +693,18 @@ def _presence_rows(r, c, v, n_rows, threshold, gene_map, width):
         yield row, stop, panel
 
 
+def _own_markers(seen: torch.Tensor, n: torch.Tensor, usable: torch.Tensor, most: int) -> torch.Tensor:
+    """The genes that tell every lineage from all others, however rare it is: of those that it shows in a larger part of its droplets than any other lineage does, the ones that say most per droplet. As many for one lineage as for another, ``most`` in all.
+
+    ``seen`` [lineages, genes]: droplets that show the gene, of ``n`` in the lineage.
+    """
+    rate = (seen + 0.5) / (n[:, None] + 1.0)
+    (top, second), owner = rate.topk(2, dim=0).values, rate.argmax(dim=0)
+    told = torch.zeros_like(rate).scatter_(0, owner[None], (top * torch.log(top / second) * usable)[None])
+    best = told.topk(min(max(most // len(n), 1), told.shape[1]), dim=1)
+    return best.indices[best.values > 0.0]
+
+
 def _fit_coexpr_exclusivity_stream(
     mat: RowBlockMatrix,
     phi_val: float,
@@ -606,29 +715,45 @@ def _fit_coexpr_exclusivity_stream(
     w_cell: torch.Tensor,
     device: torch.device,
     max_genes: int = 500,
+    lineage: torch.Tensor | None = None,
 ):
-    """Empirical-Bayes binary co-expression mutual-exclusivity model (streamed, constant memory)."""
+    """Empirical-Bayes binary co-expression mutual-exclusivity model (streamed, constant memory).
+
+    The panel holds the genes whose presence differs most from droplet to droplet, which common cell types decide, and
+    the markers of every ``lineage`` [droplets], which may be much rarer (``_own_markers``): as many again at most.
+    """
     Nb = sample_end - sample_start
     if Nb < 15:
         return None
     w_tot = float(w_cell.sum().clamp(min=1.0).item())
     cnt_g = torch.zeros(G, dtype=torch.float64, device=device)
+    M = 0 if lineage is None else int(lineage.max().item()) + 1
+    seen_mg = torch.zeros((M, G), dtype=torch.float64, device=device)
     thr = 0.5 * phi_val
     for r0, r1, rl, cl, vl in mat.iter_row_range(sample_start, sample_end):
         if rl.numel() == 0:
             continue
-        start = r0 - sample_start
-        cnt_g += _detected_counts(rl, cl, vl, thr, w_cell[start:start + r1 - r0], G)
+        rows = slice(r0 - sample_start, r1 - sample_start)
+        cnt_g += _detected_counts(rl, cl, vl, thr, w_cell[rows], G)
+        if M:
+            seen_mg += _detected_counts(rl, cl, vl, thr, w_cell[rows], G, lineage[rows], M)
 
     pg = (cnt_g / w_tot).float()
-    sc_g = pg * (1.0 - pg) * (pg >= 0.01).float() * (pg <= 0.90).float()
+    usable = pg <= 0.90
     if w_g is not None and w_g.numel() == G:
-        sc_g = sc_g * (w_g > 0).float()
-    n_avail = int((sc_g > 0).sum().item())
-    if n_avail < 10:
-        return None
-    H = min(max_genes, n_avail)
+        usable = usable & (w_g > 0)
+    sc_g = pg * (1.0 - pg) * (pg >= 0.01).float() * usable.float()
+    H = min(max_genes, int((sc_g > 0).sum().item()))
     sel = torch.argsort(sc_g.double(), descending=True, stable=True)[:H]
+    rare = torch.zeros(G, dtype=torch.bool, device=device)
+    if M >= 2:
+        n_m = torch.stack([w_cell[lineage == m].double().sum() for m in range(M)])
+        rare[_own_markers(seen_mg, n_m, usable, max_genes)] = True
+        rare[sel] = False
+        sel = torch.cat([sel, torch.nonzero(rare, as_tuple=True)[0]])
+    H = int(sel.numel())
+    if H < 10:
+        return None
     g_map = torch.full((G,), -1, dtype=torch.long, device=device)
     g_map[sel] = torch.arange(H, dtype=torch.long, device=device)
 
@@ -643,7 +768,10 @@ def _fit_coexpr_exclusivity_stream(
     p_s = pg[sel].double().clamp(1e-6, 1.0 - 1e-6)
     p_ind = p_s[:, None] * p_s[None, :]
     p11_eb = (C + 5.0 * p_ind) / (w_tot + 5.0)
-    W = torch.log(p_ind / p11_eb.clamp(min=1e-9)).clamp(min=0.0).float()
+    W = torch.log(p_ind / p11_eb.clamp(min=1e-9))
+    few = rare[sel][:, None] | rare[sel][None, :]
+    # That a rare gene is never seen with another says as much as they should have been: half a droplet beforehand (Jeffreys), on both sides
+    W = torch.where(few, torch.log((w_tot * p_ind + 0.5) / (C + 0.5)), W).clamp(min=0.0).float()
     W.fill_diagonal_(0.0)
     return g_map, H, W
 
@@ -701,107 +829,72 @@ def _fit_core_lineages(
     seed: int = 0,
     mass: torch.Tensor | None = None,
 ):
-    """Fit harmonic-JSD-merged lineage profiles weighted by homotypic-core posterior,
-    pruning clusters statistically indistinguishable from a 50/50 mixture of two larger clusters."""
+    """Profiles of the cell types, from droplets that are likely one cell: groups are joined unless they differ by more than chance.
+
+    Returns what ``_score_llr_block`` needs of them, and the lineage of every droplet (-1: of a cluster that was pruned)."""
     device = Z_b.device
     Nb = sample_end - sample_start
     if Nb < 25:
-        return None
+        return None, None
 
     w_core = (torch.sigmoid(-s_ght_o) * singlet_w).clamp(min=0.02)
     if mass is not None:
         w_core = (w_core * mass).float()
-        M_raw = max(2, min(32, int(round(math.sqrt(max(float(mass.sum().item()), 1.0)) * 0.5))))
-    else:
-        M_raw = max(2, min(32, int(round(math.sqrt(Nb) * 0.5))))
+    M_raw = micro_states(Nb if mass is None else float(mass.sum().item()), int(Z_b.shape[1]), 32)
     st = fast_kmeans_anchors(Z_b, M_raw, seed=seed)
     M_st = int(st.max().item()) + 1
     if M_st < 2:
-        return None
+        return None, None
 
-    Y_st = torch.zeros((M_st, G), dtype=torch.float64, device=device)
-    has_nz = False
+    counts, squares = torch.zeros((M_st, G), dtype=torch.float64, device=device), torch.zeros(M_st, dtype=torch.float64, device=device)
+    droplets = _added((M_st,), st, w_core)
     for r0, r1, rl, cl, vl in mat.iter_row_range(sample_start, sample_end):
         if rl.numel() == 0:
             continue
-        has_nz = True
         rows = slice(r0 - sample_start, r1 - sample_start)
-        Y_st += _lineage_counts(rl, cl, vl, phi_val, w_core[rows], st[rows], M_st, G)
-    if not has_nz:
-        return None
+        counts += _lineage_counts(rl, cl, vl, phi_val, w_core[rows], st[rows], M_st, G)
+        squares += _added((M_st,), st[rows], _added((r1 - r0,), rl.long(), vl.double()) / phi_val * w_core[rows].double() ** 2)
+    if not bool((counts > 0).any()):
+        return None, None
 
-    lin, M_lin = _merge_from_counts_matrix(Y_st, st, M_st)
+    def joined(of: np.ndarray) -> tuple[torch.Tensor, ...]:
+        """The groups put together ``of`` which they are (-1: left out): their counts, squares and droplets, and the group of every droplet."""
+        to = torch.as_tensor(of, device=device)
+        in_, M = torch.nonzero(to >= 0)[:, 0], int(of.max()) + 1
+        return _added((M, G), to[in_], counts[in_]), _added((M,), to[in_], squares[in_]), _added((M,), to[in_], droplets[in_]), to[st]
+
+    of = merged_lineages(counts, squares)
+    if of.max() < 1:
+        return None, None
+    # Clusters of doublets are no lineages: they lie halfway between two larger ones, and are deeper.
+    keep = no_bridges(*joined(of)[:3])
+    Y_mg, *_, lin = joined(np.where(keep, np.cumsum(keep) - 1, -1)[of])
+    M_lin = len(Y_mg)
     if M_lin < 2:
-        return None
-
-    Y_mg = torch.zeros((M_lin, G), dtype=torch.float64, device=device)
-    for r0, r1, rl, cl, vl in mat.iter_row_range(sample_start, sample_end):
-        if rl.numel() == 0:
-            continue
-        rows = slice(r0 - sample_start, r1 - sample_start)
-        Y_mg += _lineage_counts(rl, cl, vl, phi_val, w_core[rows], lin[rows], M_lin, G)
-
-    # Prune doublet-bridge clusters matching a 50/50 mixture of two larger clusters
-    # under the exact same unequal-depth harmonic JSD null used by _merge_from_counts_matrix.
-    if M_lin >= 3:
-        g_tot = Y_mg.sum(dim=0)
-        act_g = torch.nonzero(g_tot >= 5.0, as_tuple=False).squeeze(-1)
-        if int(act_g.numel()) > 0:
-            Y_sub = Y_mg[:, act_g].cpu().numpy()
-            L_sub = Y_sub.sum(axis=1)
-            n_g = Y_sub.shape[1]
-            P_sub = (Y_sub + 1e-6) / np.maximum(L_sub[:, None] + 1e-6 * n_g, 1.0)
-            keep_c = np.ones(M_lin, dtype=bool)
-            # Test smallest clusters first so genuine larger parent lineages remain intact
-            for c in np.argsort(L_sub):
-                if int(keep_c.sum()) <= 2:
-                    break
-                if L_sub[c] <= 1.0:
-                    keep_c[c] = False
-                    continue
-                pc = P_sub[c]
-                lc = float(L_sub[c])
-                alive = [k for k in range(M_lin) if keep_c[k] and k != c and L_sub[k] > lc]
-                if len(alive) < 2:
-                    continue
-                is_bridge = False
-                for ia in range(len(alive)):
-                    c1 = alive[ia]
-                    p1 = P_sub[c1]
-                    l1 = float(L_sub[c1])
-                    y1 = Y_sub[c1]
-                    for ib in range(ia + 1, len(alive)):
-                        c2 = alive[ib]
-                        pm = 0.5 * (p1 + P_sub[c2])
-                        mid = 0.5 * (pc + pm)
-                        d_jsd = float(0.5 * (np.sum(pc * np.log(pc / mid)) + np.sum(pm * np.log(pm / mid))))
-                        df = max(float(np.sum((Y_sub[c] + 0.5 * (y1 + Y_sub[c2])) >= 5.0)) - 1.0, 1.0)
-                        harm = (1.0 / lc + 0.25 / l1 + 0.25 / float(L_sub[c2])) / 8.0
-                        if d_jsd <= (df + 3.0 * math.sqrt(2.0 * df)) * harm + 0.025:
-                            is_bridge = True
-                            break
-                    if is_bridge:
-                        break
-                if is_bridge:
-                    keep_c[c] = False
-            if int(keep_c.sum()) >= 2 and not bool(keep_c.all()):
-                keep_t = torch.as_tensor(keep_c, dtype=torch.bool, device=device)
-                Y_mg = Y_mg[keep_t]
-                M_lin = int(Y_mg.shape[0])
+        return None, None
 
     p_bulk = (Y_mg.sum(dim=0) / Y_mg.sum().clamp(min=1.0)).float()
     P_mg = ((Y_mg.float() + 10.0 * p_bulk[None, :]) / (Y_mg.sum(dim=1, keepdim=True).float() + 10.0)).clamp(min=1e-9)
-    logP1 = torch.log(P_mg)
-    pair_i, pair_j, pairs = [], [], []
-    for c1 in range(M_lin):
-        for c2 in range(c1 + 1, M_lin):
-            pair_i.append(c1)
-            pair_j.append(c2)
-            pairs.append(torch.log((0.5 * P_mg[c1] + 0.5 * P_mg[c2]).clamp(min=1e-9)))
-    logP2 = torch.stack(pairs, dim=0)
-    pair_i_t = torch.tensor(pair_i, dtype=torch.long, device=device)
-    pair_j_t = torch.tensor(pair_j, dtype=torch.long, device=device)
-    return P_mg, logP1, logP2, pair_i_t, pair_j_t
+    pair_i_t, pair_j_t = torch.triu_indices(M_lin, M_lin, 1, device=device)
+    # Logarithms of the profiles of all pairs [pairs, genes] are held if they fit (0.5 GB): there are half as many as the square of the lineages.
+    held = _log_pairs(P_mg, pair_i_t, pair_j_t) if len(pair_i_t) * G <= 1 << 27 else None
+    return (P_mg, torch.log(P_mg), pair_i_t, pair_j_t, held), lin
+
+
+def _log_pairs(P: torch.Tensor, i: torch.Tensor, j: torch.Tensor) -> torch.Tensor:
+    """Logarithm of what a droplet with one cell each of the lineages ``i`` and ``j`` is expected to show."""
+    return torch.log((0.5 * P[i] + 0.5 * P[j]).clamp(min=1e-9)).float()
+
+
+def _tables(row: torch.Tensor, gene: torch.Tensor, count: torch.Tensor, rows: int, genes: int) -> list[torch.Tensor]:
+    """The counts of so many rows as whole tables [rows, genes] in single precision, of half a GB at most."""
+    whole = []
+    for a in range(0, rows, step := max(1, (1 << 27) // genes)):
+        n = min(step, rows - a)
+        lo, hi = torch.searchsorted(row, torch.tensor([a, a + n], device=row.device)).tolist()
+        whole.append(torch.zeros(n * genes, device=row.device).index_put_(((row[lo:hi] - a) * genes + gene[lo:hi],), count[lo:hi].float()).view(n, genes))
+    return whole
+
 
 def _row_offsets(row, size):
     """Locate contiguous runs in an ordered row array, including empty rows."""
@@ -838,9 +931,9 @@ def _score_llr_block(
     G: int,
     P_mg: torch.Tensor,
     logP1: torch.Tensor,
-    logP2: torch.Tensor,
     pair_i_t: torch.Tensor,
     pair_j_t: torch.Tensor,
+    held: torch.Tensor | None,
     top_k: int,
     device: torch.device,
 ) -> torch.Tensor:
@@ -850,7 +943,7 @@ def _score_llr_block(
         rc, cc, vc = rc[order], cc[order], vc[order]
     out = torch.empty(n_c, dtype=torch.float32, device=device)
     starts = _row_offsets(rc, n_c)
-    n_pairs = int(logP2.shape[0])
+    n_pairs = int(pair_i_t.shape[0])
     tk = min(top_k, n_pairs)
     scratch = None
     if device.type == 'cpu':
@@ -883,16 +976,22 @@ def _score_llr_block(
         if device.type == "cpu":
             offset = offset.numpy()
         b1 = _csr_mm(Xt, logP1.double().T).max(dim=1).values.float()
-        top_v = torch.full((nc_s, tk), -1e30, dtype=torch.float64, device=device)
+        # Which pair explains a droplet best is told in single precision; how well it does, below, in double. A graphics card
+        # multiplies whole tables sooner than it gathers the profiles of all pairs count by count.
+        Xt = Xt.float()
+        tables = _tables(r_s, c_s, vcd, nc_s, G) if device.type == "cuda" else None
+        top_v = torch.full((nc_s, tk), -1e30, dtype=torch.float32, device=device)
         top_i = torch.zeros((nc_s, tk), dtype=torch.long, device=device)
-        for s0 in range(0, n_pairs, 64):
-            s1 = min(n_pairs, s0 + 64)
-            mm = _csr_mm(Xt, logP2[s0:s1].double().T)
+        many = 64 if tables is None or held is None else 4096
+        for s0 in range(0, n_pairs, many):
+            s1 = min(n_pairs, s0 + many)
+            both = _log_pairs(P_mg, pair_i_t[s0:s1], pair_j_t[s0:s1]) if held is None else held[s0:s1]
+            mm = _csr_mm(Xt, both.T) if tables is None else torch.cat([X @ both.T for X in tables])
             vv, vi = torch.topk(mm, k=min(tk, int(mm.shape[1])), dim=1)
             top_v, sel = torch.topk(torch.cat([top_v, vv], dim=1), k=tk, dim=1)
             top_i = torch.gather(torch.cat([top_i, vi + s0], dim=1), 1, sel)
-        best_v = top_v[:, 0].double()
-        del Xt
+        best_v = torch.full((nc_s,), -math.inf, dtype=torch.float64, device=device)
+        del Xt, tables
         for ki in range(tk):
             ci = top_i[:, ki]
             if scratch is None:
@@ -912,6 +1011,7 @@ def _score_llr_block(
                 a = torch.take(alpha, r_s, out=mix) if mix is not None else alpha[r_s]
                 return a.mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
 
+            best_v = torch.maximum(best_v, _row_sums(probability().log_().mul_(vcd), offset))
             for _ in range(4):
                 if scratch is None:
                     pmix = alpha[r_s].mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
@@ -948,7 +1048,7 @@ def _eval_llr_stream(
     out = torch.zeros(Nb, dtype=torch.float32, device=device)
     if lin_pack is None:
         return out
-    P_mg, logP1, logP2, pair_i_t, pair_j_t = lin_pack
+    P_mg, logP1, pair_i_t, pair_j_t, held = lin_pack
     cell_blk = 4096
     for r0, r1, rl, cl, vl in mat.iter_row_range(sample_start, sample_end):
         if rl.numel() == 0:
@@ -971,9 +1071,9 @@ def _eval_llr_stream(
                 G,
                 P_mg,
                 logP1,
-                logP2,
                 pair_i_t,
                 pair_j_t,
+                held,
                 top_k,
                 device,
             )
@@ -995,7 +1095,7 @@ def _eval_llr_coo(
     out = torch.zeros(n_rows, dtype=torch.float32, device=device)
     if lin_pack is None or r.numel() == 0:
         return out
-    P_mg, logP1, logP2, pair_i_t, pair_j_t = lin_pack
+    P_mg, logP1, pair_i_t, pair_j_t, held = lin_pack
     rl_l = r
     if rl_l.numel() > 1 and bool((rl_l[1:] < rl_l[:-1]).any().item()):
         ord_r = torch.argsort(rl_l, stable=True)
@@ -1017,9 +1117,9 @@ def _eval_llr_coo(
             G,
             P_mg,
             logP1,
-            logP2,
             pair_i_t,
             pair_j_t,
+            held,
             top_k,
             device,
         )
@@ -1135,22 +1235,6 @@ def _second_parent(occupancy: torch.Tensor, first: torch.Tensor, gen: torch.Gene
     return j
 
 
-def _mass_sphere(Z: torch.Tensor, L: torch.Tensor, occupancy: torch.Tensor) -> torch.Tensor:
-    w = occupancy.double()
-    r = w.sqrt()[:, None]
-    U = L.double().clamp(min=1.0)
-    A = torch.stack((U.sqrt(), U.log()), dim=1)
-    C = A - _mean_measure(A, w)
-    B = torch.cat((torch.ones_like(r), C / _mean_measure(C.square(), w).sqrt().clamp_min(1e-4)), dim=1)
-    P, s, V = torch.linalg.svd(B * r, full_matrices=False)
-    take = s > (1e-10 * s[0].clamp(min=1.0))
-    F = Z.double()
-    Q = (F - ((B @ V[take].T) / s[take]) @ (P[:, take].T @ (r * F))).to(Z.dtype)
-    if Q.shape[1] == 1:
-        return Q / _mean_measure(Q.square(), w).sqrt().clamp_min(1e-6)
-    return Q / Q.norm(dim=1, keepdim=True).clamp(min=1e-6)
-
-
 def _rank_measure(negative: np.ndarray, positive: np.ndarray, mass: torch.Tensor) -> tuple[float, float]:
     weights = mass.detach().double().cpu().numpy()
     order = np.argsort(negative, kind="stable")
@@ -1251,10 +1335,9 @@ def score_doublets_nb_pu(
         mass_np = mass.cpu().numpy() if mass is not None else None
         if mass is not None:
             ref_size = max(1, math.ceil(float(mass.sum().item())))
-            n_syn_full = min(ref_size * 2, 40_000)
             k_nn = max(15, min(60, int(round(math.sqrt(ref_size))))) if Nb >= 16 else max(3, Nb - 1)
         else:
-            n_syn_full = min(Nb * 2, 40_000)
+            ref_size = Nb
             k_nn = max(15, min(60, int(round(math.sqrt(Nb))))) if Nb >= 16 else max(3, Nb - 1)
         gen = torch.Generator(device=device)
         _l_sig = int.from_bytes(hashlib.blake2b(np.sort(np.round(L_b.detach().cpu().numpy() * phi_val).astype(np.float32)).tobytes(), digest_size=4).digest(), 'little')
@@ -1262,40 +1345,20 @@ def score_doublets_nb_pu(
 
         ls_obs = torch.log(L_b.clamp(min=1.0))
 
-        # Constant-memory reference pool for large capture channels
-        if mass is None and Nb > 40_000:
-            ref_sub = torch.randperm(Nb, device=device, generator=gen)[:40_000]
-            Z_b_ref = Z_b[ref_sub]
-            L_b_ref = L_b[ref_sub]
-            ls_ref = ls_obs[ref_sub]
-            mass_ref = None
-            self_pos = torch.full((Nb,), -1, dtype=torch.long, device=device)
-            self_pos[ref_sub] = torch.arange(ref_sub.numel(), dtype=torch.long, device=device)
-            ivf_thr = 50_000
-        elif mass is not None and Nb > 80_000:
-            occ_idx = torch.nonzero(mass >= 0.5, as_tuple=False).view(-1)
-            if occ_idx.numel() >= 40_000:
-                ref_sub = occ_idx[torch.randperm(occ_idx.numel(), device=device, generator=gen)[:40_000]]
-            else:
-                bg_idx = torch.nonzero(mass < 0.5, as_tuple=False).view(-1)
-                n_bg = min(40_000 - int(occ_idx.numel()), int(bg_idx.numel()))
-                bg_take = bg_idx[torch.randperm(bg_idx.numel(), device=device, generator=gen)[:n_bg]]
-                ref_sub = torch.cat([occ_idx, bg_take], dim=0)
-            Z_b_ref = Z_b[ref_sub]
-            L_b_ref = L_b[ref_sub]
-            ls_ref = ls_obs[ref_sub]
-            mass_ref = mass[ref_sub]
-            self_pos = torch.full((Nb,), -1, dtype=torch.long, device=device)
-            self_pos[ref_sub] = torch.arange(ref_sub.numel(), dtype=torch.long, device=device)
-            ivf_thr = 50_000
-        else:
-            ref_sub = None
-            Z_b_ref = Z_b
-            L_b_ref = L_b
-            ls_ref = ls_obs
-            mass_ref = mass
-            self_pos = torch.arange(Nb, dtype=torch.long, device=device)
-            ivf_thr = None
+        # Every droplet is in the reference, and so is every cell of a rare type. Only of an unfiltered channel, most of
+        # which are empty droplets, those are left out that together hold less than half a cell.
+        ref_sub, ivf_thr = None, 50_000 if Nb > (40_000 if mass is None else 80_000) else None
+        if mass is not None and ivf_thr is not None:
+            fullest = torch.argsort(mass, descending=True, stable=True)
+            ref_sub = fullest[mass.sum() - torch.cumsum(mass[fullest], 0) + mass[fullest] >= 0.5].sort().values
+        Z_b_ref, L_b_ref, ls_ref, mass_ref = (v if ref_sub is None or v is None else v[ref_sub] for v in (Z_b, L_b, ls_obs, mass))
+        self_pos = torch.arange(Nb, dtype=torch.long, device=device)
+        if ref_sub is not None:
+            self_pos = torch.full_like(self_pos, -1).index_put_((ref_sub,), self_pos[: len(ref_sub)])
+
+        def near(query, ref, k, held=None):
+            return gpu_batched_knn(query, ref, k=k, self_ref_pos=held, use_ivf_above=ivf_thr or len(ref))[1]
+
         n_ref = int(Z_b_ref.shape[0])
         k_hom = max(2, min(15, n_ref - 1))
 
@@ -1326,23 +1389,18 @@ def score_doublets_nb_pu(
 
         # Local neighbors for paired homotypic synthetic control and initial local depth
         sp_ref = torch.arange(n_ref, dtype=torch.long, device=device)
-        _, nbr_ref_all = _gpu_batched_knn_exact(Z_b_ref, Z_b_ref, k=min(max(k_nn, k_hom), n_ref - 1), self_ref_pos=sp_ref)
+        nbr_ref_all = near(Z_b_ref, Z_b_ref, min(max(k_nn, k_hom), n_ref - 1), sp_ref)
         nbr_hom = nbr_ref_all[:, :k_hom]
         if ref_sub is None:
             nb_lo_init = nbr_ref_all[:, : min(k_nn, n_ref - 1)]
         else:
-            _, nb_lo_init = _gpu_batched_knn_exact(Z_b, Z_b_ref, k=min(k_nn, n_ref), self_ref_pos=self_pos)
-
-        # Per-pass synthetic budgets: compact warm-up on pass 1, full n_syn_full on final pass;
-        # depth-thinned paired control capped at 12,000 for bounded thinning/projection cost.
+            nb_lo_init = near(Z_b, Z_b_ref, min(k_nn, n_ref), self_pos)
 
         # Unit-sphere coordinates for rare-pole-safe clustering (avoids ||Z|| ~ 1/sqrt(f_c) singleton shattering)
         if int(Z_b.shape[1]) >= 2:
             Z_unit_b = Z_b / Z_b.norm(dim=1, keepdim=True).clamp(min=1e-6)
-            Z_unit_ref = Z_b_ref / Z_b_ref.norm(dim=1, keepdim=True).clamp(min=1e-6)
         else:
             Z_unit_b = Z_b
-            Z_unit_ref = Z_b_ref
         # Deterministic micro-state partition of Z_b_ref for exact cross-state importance-sampling proposal
         m_bal = min(max(int(Z_b_ref.shape[1]) + 2, 6), max(2, n_ref // 20))
         c_ref = fast_kmeans_anchors(Z_b_ref, m_bal, seed=seed)
@@ -1366,50 +1424,57 @@ def score_doublets_nb_pu(
         for _step in range(n_warmup + n_rep):
             it = _step if _step < n_warmup else n_warmup
             is_final_pass = it == (n_passes - 1)
-            n_syn = n_syn_full if (it == n_passes - 1) else min(n_syn_full, 16_000)
-            n_thin = min(n_syn, 12_000)
-            kc = min(k_nn, n_ref + n_syn - 1)
-            kc_sp = min(k_nn * 3, max(3, (n_ref + n_thin) // 2), n_ref + n_thin - 1)
-            kc_gh = min(k_nn, 2 * n_thin - 1)
-            n_s_eval = min(n_thin, 4000)
-            syn_self = torch.arange(n_ref, n_ref + n_s_eval, dtype=torch.long, device=device)
-
             w_ref = singlet_w_b[ref_sub] if ref_sub is not None else singlet_w_b
             if mass_ref is not None:
                 w_ref = w_ref * mass_ref
             p_w = w_ref / w_ref.sum().clamp(min=1e-8)
-            p1_r = safe_multinomial(p_w, n_syn, generator=gen)
-            if n_c_nonempty >= 2:
+            cw = torch.zeros(m_bal, dtype=torch.float64, device=device)
+            cw.scatter_add_(0, c_ref, p_w.double())
+            p_hom_cur = float((cw * cw).sum().item())
+
+            # The full synthetic set has two doublets for every droplet, or if that is more k_nn for each of the 1 / (2 p_hom^2)
+            # pairs of states that there effectively are. Banks are smaller where that is a lot, but never leave these pairs
+            # fewer, and rare states keep all that the full set would give them.
+            pairs = math.ceil(0.5 * k_nn / max(p_hom_cur * p_hom_cur, 1e-12))
+            n_full = max(2 * ref_size, pairs)
+            release_memory(device)
+            n_syn = min(n_full, max(40_000 if is_final_pass else 16_000, pairs))
+            n_thin = min(n_syn, max(12_000, pairs))
+            n_ge = min(n_thin, max(4000, math.ceil(pairs / k_nn)))          # these only calibrate: every pair at least once
+            kc = min(k_nn, n_ref + n_syn - 1)
+            kc_sp = min(k_nn * 3, max(3, (n_ref + n_thin) // 2), n_ref + n_thin - 1)
+            kc_gh = min(k_nn, 2 * n_thin - 1)
+            syn_self = torch.arange(n_ref, n_ref + n_ge, dtype=torch.long, device=device)
+
+            crossed = n_c_nonempty >= 2 and int((cw > 0.0).sum().item()) >= 2 and p_hom_cur < 1.0 - 1e-8
+            if crossed:
+                p1_r, (_, thin_w1, syn_w1) = _first_parents(p_w, c_ref, cw, n_full, [n_ge, n_thin, n_syn], gen)
+            else:
+                p1_r, thin_w1, syn_w1 = safe_multinomial(p_w, n_syn, generator=gen), None, None
+            if crossed:
                 # Smooth C^inf collision-compensated mixture: draw p2 ~ (1 - p_hom^2)*p_w + p_hom^2*(p_w | c(p2) != c(p1))
                 # Zero thresholds: preserves ~99% natural pairing on balanced tissues while eliminating 96%^2 homotypic collapse!
-                cw = torch.zeros(m_bal, dtype=torch.float64, device=device)
-                cw.scatter_add_(0, c_ref, p_w.double())
-                p_hom_cur = float((cw * cw).sum().item())
-                if int((cw > 0.0).sum().item()) >= 2 and p_hom_cur < 1.0 - 1e-8:
-                    alpha_cross = p_hom_cur * p_hom_cur
-                    c1 = c_ref[p1_r]
-                    off_p = cw[None, :].expand(m_bal, m_bal).clone()
-                    off_p.fill_diagonal_(0.0)
-                    off_s = off_p.sum(dim=1, keepdim=True)
-                    off_p = torch.where(off_s > 0.0, off_p / off_s.clamp_min(1e-30), cw[None, :])
-                    mix_p = (1.0 - alpha_cross) * cw[None, :] + alpha_cross * off_p
-                    cdf_c = torch.cumsum(mix_p, dim=1)
-                    cdf_c[:, -1] = 1.0
-                    u_c = torch.rand(n_syn, dtype=torch.float64, device=device, generator=gen)
-                    c2 = torch.searchsorted(cdf_c[c1].contiguous(), u_c[:, None]).squeeze(1).clamp(max=m_bal - 1)
-                    w_ord_c = p_w[c_ord].double()
-                    c_pref = torch.cumsum(w_ord_c, dim=0)
-                    c_base = torch.where(c_starts > 0, c_pref[(c_starts - 1).clamp_min(0)], torch.zeros_like(c_starts, dtype=torch.float64))
-                    c_tot = (c_pref[(c_ends - 1).clamp_min(0)] - c_base).clamp_min(0.0)
-                    u_in = torch.rand(n_syn, dtype=torch.float64, device=device, generator=gen)
-                    tgt = c_base[c2] + u_in * c_tot[c2]
-                    pos_in = torch.searchsorted(c_pref, tgt).clamp(min=c_starts[c2], max=(c_ends[c2] - 1).clamp_min(0))
-                    p2g_r = c_ord[pos_in]
-                    # Exact Radon-Nikodym importance weight p_nat(c1, c2) / q(c1, c2) = cw[c2] / mix_p[c1, c2]
-                    syn_w = (cw[c2] / mix_p[c1, c2].clamp(min=1e-30)).float()
-                else:
-                    p2g_r = safe_multinomial(p_w, n_syn, generator=gen) if mass_ref is None else _second_parent(w_ref, p1_r, gen)
-                    syn_w = None
+                alpha_cross = p_hom_cur * p_hom_cur
+                c1 = c_ref[p1_r]
+                off_p = cw[None, :].expand(m_bal, m_bal).clone()
+                off_p.fill_diagonal_(0.0)
+                off_s = off_p.sum(dim=1, keepdim=True)
+                off_p = torch.where(off_s > 0.0, off_p / off_s.clamp_min(1e-30), cw[None, :])
+                mix_p = (1.0 - alpha_cross) * cw[None, :] + alpha_cross * off_p
+                cdf_c = torch.cumsum(mix_p, dim=1)
+                cdf_c[:, -1] = 1.0
+                u_c = torch.rand(n_syn, dtype=torch.float64, device=device, generator=gen)
+                c2 = torch.searchsorted(cdf_c[c1].contiguous(), u_c[:, None]).squeeze(1).clamp(max=m_bal - 1)
+                w_ord_c = p_w[c_ord].double()
+                c_pref = torch.cumsum(w_ord_c, dim=0)
+                c_base = torch.where(c_starts > 0, c_pref[(c_starts - 1).clamp_min(0)], torch.zeros_like(c_starts, dtype=torch.float64))
+                c_tot = (c_pref[(c_ends - 1).clamp_min(0)] - c_base).clamp_min(0.0)
+                u_in = torch.rand(n_syn, dtype=torch.float64, device=device, generator=gen)
+                tgt = c_base[c2] + u_in * c_tot[c2]
+                pos_in = torch.searchsorted(c_pref, tgt).clamp(min=c_starts[c2], max=(c_ends[c2] - 1).clamp_min(0))
+                p2g_r = c_ord[pos_in]
+                # Exact Radon-Nikodym importance weight p_nat(c1, c2) / q(c1, c2) = cw[c2] / mix_p[c1, c2]
+                syn_w = (cw[c2] / mix_p[c1, c2].clamp(min=1e-30)).float()
             else:
                 p2g_r = safe_multinomial(p_w, n_syn, generator=gen) if mass_ref is None else _second_parent(w_ref, p1_r, gen)
                 syn_w = None
@@ -1436,59 +1501,56 @@ def score_doublets_nb_pu(
             else:
                 p1_loc, p2g_loc, p2h_loc = p1_r, p2g_r, p2h_t
 
-            r_syn, c_syn, v_syn = _build_synthetic_doublet_coo_from_sample(
-                mat, phi_val, st, en, p1_loc, p2g_loc, n_syn, G
-            )
-            Z_syn_full, L_syn_full = project_anscombe_nb_frozen(r_syn, c_syn, v_syn, n_syn, spec_state)
+            # Exact weights of the first parents' states in each bank, on top of those of the second parents
+            sw_thin = None if syn_w is None else syn_w[:n_thin]
+            hom_w = None if thin_w1 is None else thin_w1[c_ref[p1_t]]
+            bank_w = None if syn_w1 is None else syn_w1[c_ref[p1_r]]
+            sw_thin = sw_thin if hom_w is None else sw_thin * hom_w
+            ge_w = None if syn_w is None else syn_w[:n_ge]                     # those that calibrate are a natural sample of first parents
+            syn_w = syn_w if bank_w is None else syn_w * bank_w
 
-
-            # Paired depth-matched binomial thinning (shared target depths cancel Monte Carlo depth noise)
+            # Counts of one tile of the bank at a time. Paired depth-matched binomial thinning (shared target depths cancel Monte Carlo depth noise)
+            tiles = [slice(i, min(i + _BANK_TILE, n_syn)) for i in range(0, n_syn, _BANK_TILE)]
+            counts = lambda q: _build_synthetic_doublet_coo_from_sample(mat, phi_val, st, en, p1_loc[q], p2g_loc[q], q.stop - q.start, G)
             idx_t = torch.randint(0, n_ref, (n_thin,), device=device, generator=gen) if mass_ref is None else safe_multinomial(mass_ref, n_thin, generator=gen)
             L_tgt = L_b_ref[idx_t]
-            if n_thin < n_syn:
-                m_th = slice(None, int(torch.searchsorted(r_syn, n_thin)))
-                r_gs, c_gs, v_gs = r_syn[m_th], c_syn[m_th], v_syn[m_th]
-            else:
-                r_gs, c_gs, v_gs = r_syn, c_syn, v_syn
-            r_gt, c_gt, v_gt = _binomial_thin_to_targets(r_gs, c_gs, v_gs, n_thin, L_tgt, gen)
-            Z_gt, L_gt = project_anscombe_nb_frozen(r_gt, c_gt, v_gt, n_thin, spec_state)
-            del r_gt, c_gt, v_gt, r_gs, c_gs, v_gs
-            r_hom, c_hom, v_hom = _build_synthetic_doublet_coo_from_sample(
-                mat, phi_val, st, en, p1_loc[:n_thin], p2h_loc, n_thin, G
-            )
-            r_ht, c_ht, v_ht = _binomial_thin_to_targets(r_hom, c_hom, v_hom, n_thin, L_tgt, gen)
-            Z_ht, L_ht = project_anscombe_nb_frozen(r_ht, c_ht, v_ht, n_thin, spec_state)
-            del r_ht, c_ht, v_ht, r_hom, c_hom, v_hom
+            whole, thinned, paired = [], [], []
+            for q in tiles:
+                n_q, t = q.stop - q.start, slice(q.start, min(q.stop, n_thin))
+                r_syn, c_syn, v_syn = counts(q)
+                whole.append(project_anscombe_nb_frozen(r_syn, c_syn, v_syn, n_q, spec_state))
+                n_t = t.stop - t.start
+                if n_t <= 0:
+                    continue
+                part = slice(None, int(torch.searchsorted(r_syn, n_t))) if n_t < n_q else slice(None)
+                r_gt, c_gt, v_gt = _binomial_thin_to_targets(r_syn[part], c_syn[part], v_syn[part], n_t, L_tgt[t], gen)
+                thinned.append(project_anscombe_nb_frozen(r_gt, c_gt, v_gt, n_t, spec_state))
+                del r_gt, c_gt, v_gt
+                r_hom, c_hom, v_hom = _build_synthetic_doublet_coo_from_sample(mat, phi_val, st, en, p1_loc[t], p2h_loc[t], n_t, G)
+                r_ht, c_ht, v_ht = _binomial_thin_to_targets(r_hom, c_hom, v_hom, n_t, L_tgt[t], gen)
+                paired.append(project_anscombe_nb_frozen(r_ht, c_ht, v_ht, n_t, spec_state))
+                del r_ht, c_ht, v_ht, r_hom, c_hom, v_hom
+            (Z_syn_full, L_syn_full), (Z_gt, L_gt), (Z_ht, L_ht) = ([torch.cat(v) for v in zip(*parts)] for parts in (whole, thinned, paired))
+            del whole, thinned, paired
 
             # Depth-thinned heterotypic-vs-homotypic density ratio log(p_glob_thin / p_hom_thin).
             # Querying unthinned Z_syn_full matches unthinned observed doublets in Z_b; ght_self
             # unconditionally masks the thinned child Z_gt[i] of each synthetic parent pair.
-            n_ge = min(n_thin, n_syn, 4000)
             ght_self = torch.arange(n_thin, n_thin + n_ge, dtype=torch.long, device=device)
-            sw_thin = None if syn_w is None else syn_w[:n_thin]
-            s_ght_o = _knn_log_density_ratio(Z_b, Z_ht, Z_gt, kc_gh, None, use_ivf_above=ivf_thr, syn_weights=sw_thin)
-            s_ght_g_full = _knn_log_density_ratio(Z_syn_full[:n_ge], Z_ht, Z_gt, kc_gh, ght_self, use_ivf_above=ivf_thr, syn_weights=sw_thin)
+            s_ght_o = _knn_log_density_ratio(Z_b, Z_ht, Z_gt, kc_gh, None, use_ivf_above=ivf_thr, obs_weights=hom_w, syn_weights=sw_thin)
+            s_ght_g_full = _knn_log_density_ratio(Z_syn_full[:n_ge], Z_ht, Z_gt, kc_gh, ght_self, use_ivf_above=ivf_thr, obs_weights=hom_w, syn_weights=sw_thin)
 
             # Paired homotypic-controlled heterotypic shrinkage estimated under matched unweighted Pass-1 sampling
             if it == 0:
-                if mass_ref is None:
-                    Z_sp_all = _orth_unit_sphere(
-                        torch.cat([Z_b_ref, Z_gt, Z_ht], dim=0),
-                        torch.cat([L_b_ref, L_gt, L_ht], dim=0),
-                    )
-                else:
-                    Z_sp_all = _mass_sphere(
-                        torch.cat([Z_b_ref, Z_gt, Z_ht], dim=0),
-                        torch.cat([L_b_ref, L_gt, L_ht], dim=0),
-                        torch.cat([mass_ref, mass_ref.new_ones(2 * n_thin)]),
-                    )
+                together = torch.cat([Z_b_ref, Z_gt, Z_ht], dim=0), torch.cat([L_b_ref, L_gt, L_ht], dim=0)
+                Z_sp_all = _sphere_law(*together, None if mass_ref is None else torch.cat([mass_ref, mass_ref.new_ones(2 * n_thin)]))(*together)
                 Zo_sp = Z_sp_all[:n_ref]
                 Zg_sp = Z_sp_all[n_ref : n_ref + n_thin]
                 Zh_sp = Z_sp_all[n_ref + n_thin :]
                 sp_o_go = _knn_log_density_ratio(Zo_sp, Zo_sp, Zg_sp, kc_sp, sp_ref, use_ivf_above=ivf_thr, obs_weights=mass_ref, syn_weights=sw_thin).cpu().numpy()
-                sp_g_go = _knn_log_density_ratio(Zg_sp[:n_s_eval], Zo_sp, Zg_sp, kc_sp, syn_self, obs_weights=mass_ref, syn_weights=sw_thin).cpu().numpy()
-                sp_o_ho = _knn_log_density_ratio(Zo_sp, Zo_sp, Zh_sp, kc_sp, sp_ref, use_ivf_above=ivf_thr, obs_weights=mass_ref).cpu().numpy()
-                sp_h_ho = _knn_log_density_ratio(Zh_sp[:n_s_eval], Zo_sp, Zh_sp, kc_sp, syn_self, obs_weights=mass_ref).cpu().numpy()
+                sp_g_go = _knn_log_density_ratio(Zg_sp[:n_ge], Zo_sp, Zg_sp, kc_sp, syn_self, obs_weights=mass_ref, syn_weights=sw_thin).cpu().numpy()
+                sp_o_ho = _knn_log_density_ratio(Zo_sp, Zo_sp, Zh_sp, kc_sp, sp_ref, use_ivf_above=ivf_thr, obs_weights=mass_ref, syn_weights=hom_w).cpu().numpy()
+                sp_h_ho = _knn_log_density_ratio(Zh_sp[:n_ge], Zo_sp, Zh_sp, kc_sp, syn_self, obs_weights=mass_ref, syn_weights=hom_w).cpu().numpy()
                 if mass_ref is None:
                     a_go, se_go = _mann_whitney_auc_se(sp_o_go, sp_g_go)
                     a_ho, se_ho = _mann_whitney_auc_se(sp_o_ho, sp_h_ho)
@@ -1507,8 +1569,8 @@ def score_doublets_nb_pu(
                     # In 1D, averaging (z1+z2)/2 contracts variance by 1/sqrt(2) even on a uniform continuum;
                     # verify cross-pairs actually land in a lower-density valley of Z_obs than homotypic pairs do.
                     k_val = min(k_nn, max(1, n_ref - 1))
-                    d_gt_obs, _ = _gpu_batched_knn_exact(Zg_sp[:n_s_eval], Zo_sp, k=k_val)
-                    d_ht_obs, _ = _gpu_batched_knn_exact(Zh_sp[:n_s_eval], Zo_sp, k=k_val)
+                    d_gt_obs, _ = _gpu_batched_knn_exact(Zg_sp[:n_ge], Zo_sp, k=k_val)
+                    d_ht_obs, _ = _gpu_batched_knn_exact(Zh_sp[:n_ge], Zo_sp, k=k_val)
                     a_val, _ = _mann_whitney_auc_se(d_ht_obs[:, -1].cpu().numpy(), d_gt_obs[:, -1].cpu().numpy())
                     d_net = min(d_net, max(0.0, 2.0 * a_val - 1.0))
                 w_js = max(0.0, 1.0 - (4.0 * se_d * se_d) / max(d_net * d_net, 1e-12)) if d_net > 0.0 else 0.0
@@ -1518,13 +1580,14 @@ def score_doublets_nb_pu(
 
             # Core-anchored 2-lineage profile-alpha LLR and EB co-expression exclusivity:
             # On final-pass replicates (_step > n_warmup), singlet_w_b is frozen; local-depth covariates are invariant and lineage/co-expression models are frozen at the first final-pass replicate.
-            if (not is_final_pass) or (_step == n_warmup):
+            frozen = _step > n_warmup
+            if not frozen:
                 w_core = (torch.sigmoid(-s_ght_o) * singlet_w_b).clamp(min=0.02)
                 if mass is not None:
                     w_core = (w_core * mass).float()
-                lin_pack = _fit_core_lineages(mat, phi_val, st, en, Z_unit_b, G, s_ght_o, singlet_w_b, gen, seed=seed, mass=mass)
+                lin_pack, lineage = _fit_core_lineages(mat, phi_val, st, en, Z_unit_b, G, s_ght_o, singlet_w_b, gen, seed=seed, mass=mass)
                 llr_o = _eval_llr_stream(mat, phi_val, st, en, L_b, G, lin_pack, device, top_k=1)
-                cx_model = _fit_coexpr_exclusivity_stream(mat, phi_val, st, en, G, w_g, w_core, device, max_genes=500)
+                cx_model = _fit_coexpr_exclusivity_stream(mat, phi_val, st, en, G, w_g, w_core, device, lineage=lineage)
                 pmi_o = _eval_coexpr_exclusivity_stream(mat, phi_val, st, en, cx_model, device)
 
                 # Singlet-anchored local and global log-depth covariates
@@ -1533,7 +1596,7 @@ def score_doublets_nb_pu(
                     Z_sr = Z_b_ref[keep_s]
                     ls_sr = ls_ref[keep_s]
                     w_sr = mass_ref[keep_s] if mass_ref is not None else None
-                    _, nb_lo = _gpu_batched_knn_exact(Z_b, Z_sr, k=min(k_nn, int(Z_sr.shape[0])))
+                    nb_lo = near(Z_b, Z_sr, min(k_nn, int(Z_sr.shape[0])))
                     if w_sr is None:
                         dL_obs = ls_obs - _row_median(ls_sr[nb_lo])
                         ls_med = ls_sr.median()
@@ -1557,18 +1620,23 @@ def score_doublets_nb_pu(
                     dL_mad = float((torch.median(torch.abs(dL_ref - torch.median(dL_ref))) * 1.4826).clamp(min=0.15).item())
                 else:
                     dL_mad = float((_median_measure(torch.abs(dL_ref - _median_measure(dL_ref, mass_ref)), mass_ref) * 1.4826).clamp(min=0.15).item())
-            llr_g = _eval_llr_coo(r_syn, c_syn, v_syn, n_syn, L_syn_full, G, lin_pack, device, top_k=1)
-            pmi_g = _eval_coexpr_exclusivity_coo(r_syn, c_syn, v_syn, n_syn, cx_model, device)
-            del c_syn
+            seen = []
+            for q in tiles:
+                if len(tiles) > 1:
+                    r_syn, c_syn, v_syn = counts(q)
+                n_q = q.stop - q.start
+                seen.append((_eval_llr_coo(r_syn, c_syn, v_syn, n_q, L_syn_full[q], G, lin_pack, device, top_k=1), _eval_coexpr_exclusivity_coo(r_syn, c_syn, v_syn, n_q, cx_model, device), _occupied(r_syn, v_syn, n_q, 0.5).float().clamp(min=1.0)))
+            llr_g, pmi_g, ng_syn = (torch.cat(v) for v in zip(*seen))
+            del r_syn, c_syn, v_syn, seen
 
-            l_sd = float(llr_g.std().clamp(min=0.15).item())
-            p_sd = float(pmi_g.std().clamp(min=0.25).item())
+            if not frozen:                                                     # the coordinates of the droplets, and so their neighbours among each other, are the same for all banks of the final pass
+                l_sd = float(_spread(llr_g, bank_w).clamp(min=0.15).item())
+                p_sd = float(_spread(pmi_g, bank_w).clamp(min=0.25).item())
+                known = {view: {} for view in ("loc", "glb", "sp")}
 
             ls_syn = torch.log(L_syn_full.clamp(min=1.0))
-            _, nb_ls = _gpu_batched_knn_exact(Z_syn_full, Z_sr, k=min(k_nn, int(Z_sr.shape[0])))
+            nb_ls = near(Z_syn_full, Z_sr, min(k_nn, int(Z_sr.shape[0])))
             dL_syn = (ls_syn - _row_median(ls_sr[nb_ls])) if w_sr is None else (ls_syn - _median_measure(ls_sr[nb_ls], w_sr[nb_ls]))
-            ng_syn = _occupied(r_syn, v_syn, n_syn, 0.5).float().clamp(min=1.0)
-            del r_syn, v_syn
             rich_syn = _eval_depth_richness_residual(ls_syn, ng_syn, coef_rich, mu_ls, sd_ls)
 
             Z0_syn = Z_syn_full - z_mean
@@ -1620,26 +1688,15 @@ def score_doublets_nb_pu(
             U_glb_ref = U_glb_o[ref_sub] if ref_sub is not None else U_glb_o
 
             ow_use = w_ref if (it > 0 or mass_ref is not None) else None
-            syn_self_g = torch.arange(n_ref, n_ref + n_ge, dtype=torch.long, device=device)
-            sc_loc_o, sc_loc_g = _ratio_pair(U_loc_o, U_loc_ref, U_loc_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use, syn_weights=syn_w)
-            sc_glb_o, sc_glb_g = _ratio_pair(U_glb_o, U_glb_ref, U_glb_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use, syn_weights=syn_w)
+            sc_loc_o, sc_loc_g = _ratio_pair(U_loc_o, U_loc_ref, U_loc_g, n_ge, kc, self_pos, ivf_thr, ow_use, syn_weights=syn_w, known=known["loc"])
+            sc_glb_o, sc_glb_g = _ratio_pair(U_glb_o, U_glb_ref, U_glb_g, n_ge, kc, self_pos, ivf_thr, ow_use, syn_weights=syn_w, known=known["glb"])
 
-            if mass is None:
-                Z_spu = _orth_unit_sphere(
-                    torch.cat([Z_b, Z_syn_full], dim=0),
-                    torch.cat([L_b, L_syn_full], dim=0),
-                )
-            else:
-                Z_spu = _mass_sphere(
-                    torch.cat([Z_b, Z_syn_full], dim=0),
-                    torch.cat([L_b, L_syn_full], dim=0),
-                    torch.cat([mass, mass.new_ones(n_syn)]),
-                )
-            Z_spu_o = Z_spu[:Nb]
-            Z_spu_g = Z_spu[Nb:]
+            if not frozen:
+                on_sphere = _sphere_law(torch.cat([Z_b, Z_syn_full], dim=0), torch.cat([L_b, L_syn_full], dim=0), None if mass is None else torch.cat([mass, mass.new_ones(n_syn)]))
+            Z_spu_o, Z_spu_g = on_sphere(Z_b, L_b), on_sphere(Z_syn_full, L_syn_full)
             Z_spu_ref = Z_spu_o[ref_sub] if ref_sub is not None else Z_spu_o
-            sc_sp_o, sc_sp_g = _ratio_pair(Z_spu_o, Z_spu_ref, Z_spu_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use, syn_weights=syn_w)
-            del Z_spu, Z_spu_o, Z_spu_g, Z_spu_ref, U_loc_o, U_loc_g, U_loc_ref, U_glb_o, U_glb_g, U_glb_ref
+            sc_sp_o, sc_sp_g = _ratio_pair(Z_spu_o, Z_spu_ref, Z_spu_g, n_ge, kc, self_pos, ivf_thr, ow_use, syn_weights=syn_w, known=known["sp"])
+            del Z_spu_o, Z_spu_g, Z_spu_ref, U_loc_o, U_loc_g, U_loc_ref, U_glb_o, U_glb_g, U_glb_ref
 
             r_loc = torch.exp(sc_loc_o.clamp(-15.0, 15.0))
             r_glb = torch.exp(sc_glb_o.clamp(-15.0, 15.0))
@@ -1661,7 +1718,7 @@ def score_doublets_nb_pu(
 
             if is_final_pass and n_rep > 1:
                 _rp_acc = r_post.double() if _rp_acc is None else (_rp_acc + r_post.double())
-                _rpg_list.append((r_post_g.detach(), None if syn_w is None else syn_w[:n_ge].detach()))
+                _rpg_list.append((r_post_g.detach(), None if ge_w is None else ge_w.detach()))
                 if _step < n_warmup + n_rep - 1:
                     continue
                 r_post = (_rp_acc / float(n_rep)).float()
@@ -1679,7 +1736,7 @@ def score_doublets_nb_pu(
                 sep_sp=1.0,
                 w_het=w_het,
                 r_obs_views_only=r_obs_v,
-                syn_weights=(None if syn_w is None else ((sw_bls_cat if (is_final_pass and n_rep > 1) else syn_w[:n_ge]).detach().cpu().numpy())),
+                syn_weights=(None if ge_w is None else ((sw_bls_cat if (is_final_pass and n_rep > 1) else ge_w).detach().cpu().numpy())),
             )
             if not is_final_pass:
                 singlet_w_b = torch.as_tensor(1.0 - prob_b, dtype=torch.float32, device=device).clamp(min=0.05)
@@ -1692,6 +1749,7 @@ def score_doublets_nb_pu(
             log_bf_all[st:en] = (score_obs.detach() + torch.log(mass.clamp_min(1e-30)).float())
         pi_d_sample[s] = float(pi_hat)
 
+    mat._held_sample = None
     return {
         "doublet_prob": dbl_prob_all,
         "log_bf": log_bf_all,

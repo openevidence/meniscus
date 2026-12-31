@@ -58,15 +58,13 @@ def test_empty_adata_gene_alignment_permuted_and_superset():
     ad_emp = anndata.AnnData(X=X_emp_rev)
     ad_emp.var_names = list(reversed(genes)) + [f"EXTRA_{i}" for i in range(30)]
 
-    out_pos = Meniscus(device="cpu", seed=0).fit_transform(
-        ad_cells, empty_profile=np.asarray(X_emp_base.sum(axis=0)).ravel(), copy=True
-    )
-    out_aligned = Meniscus(device="cpu", seed=0).fit_transform(ad_cells, empty_adata=ad_emp, copy=True)
-    np.testing.assert_allclose(
-        out_aligned.obs["meniscus_ambient_fraction"].to_numpy(),
-        out_pos.obs["meniscus_ambient_fraction"].to_numpy(),
-        atol=1e-4,
-    )
+    ad_emp_in_order = anndata.AnnData(X=X_emp_base)
+    ad_emp_in_order.var_names = genes
+    fraction = lambda **empties: Meniscus(device="cpu", seed=0).fit_transform(ad_cells, copy=True, **empties).obs["meniscus_ambient_fraction"].to_numpy()
+    aligned = fraction(empty_adata=ad_emp)
+    np.testing.assert_allclose(aligned, fraction(empty_adata=ad_emp_in_order), atol=1e-6)
+    # A profile alone does not say how much an empty droplet holds, so the amount may differ a little.
+    np.testing.assert_allclose(aligned, fraction(empty_profile=np.asarray(X_emp_base.sum(axis=0)).ravel()), atol=5e-3)
 
     # Missing genes in empty_adata must raise ValueError cleanly
     ad_emp_missing = ad_emp[:, 5:].copy()

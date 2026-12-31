@@ -8,6 +8,7 @@ import sys
 from typing import Any, Iterator, Sequence
 
 import numpy as np
+import scipy.sparse as sp
 
 from . import Meniscus, __version__
 from .model import _coerce_input, _is_anndata, _is_h5ad_path
@@ -35,20 +36,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-clean", action="store_true", help="Skip materializing layers['meniscus_clean'].")
     p.add_argument("--round-counts", action="store_true", help="Store layers['meniscus_clean'] as whole numbers (unbiased random rounding).")
     p.add_argument("--denoise", action="store_true", help="Store LOMO denoised rates in layers['meniscus_denoised'] (cells x genes, written piece by piece).")
-    p.add_argument("--denoise-sparse", action="store_true", help="Store the sparse cell-by-cell denoising operator in obsp['meniscus_denoise_W'] instead of denoised rates.")
+    p.add_argument("--denoise-sparse", action="store_true", help="Store the sparse cell-by-cell denoising operator W in obsp['meniscus_denoise_W'] instead of denoised rates; above 100,000 cells its factors, W = B @ C - diag(d), in obsp['meniscus_denoise_B'], obsp['meniscus_denoise_C'] and obs['meniscus_denoise_d'].")
     p.add_argument("--version", action="version", version=f"meniscus {__version__}")
     return p
 
 
 def _load(source: str, backed: bool) -> Any:
-    if backed:
-        if not _is_h5ad_path(source):
-            raise SystemExit(f"--backed reads .h5ad files only, not {source!r}.")
+    if backed and not _is_h5ad_path(source):
+        raise SystemExit(f"--backed reads .h5ad files only, not {source!r}.")
+    if _is_h5ad_path(source):
         try:
             import anndata as ad
         except ImportError as exc:
             raise SystemExit(_NEEDS_ANNDATA) from exc
-        return ad.read_h5ad(source, backed="r")
+        return ad.read_h5ad(source, backed="r") if backed else source          # the model reads it itself, as suits its size
     try:
         data, known = _coerce_input(source)
     except ImportError as exc:
@@ -90,9 +91,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     model = Meniscus(device=args.device, seed=args.seed, n_threads=args.threads)
     keys = dict(batch_key=args.batch_key, sample_key=args.sample_key, layer=args.layer)
     res = model.fit_transform(adata, empty_adata=args.empty, materialize_clean=not args.no_clean, round_counts=args.round_counts, **keys)
+    if args.layer == "raw" and "raw" not in res.layers:                        # the counts of .raw are X of the result
+        keys["layer"] = None
     blocks = None
     if args.denoise_sparse:
-        res.obsp["meniscus_denoise_W"] = model.denoise(res, return_sparse_operator=True, **keys)[0]
+        W = model.denoise(res, return_sparse_operator=True, **keys)[0]
+        if sp.issparse(W):
+            res.obsp["meniscus_denoise_W"] = W
+        else:                                                                  # above 100,000 cells: W = B @ C - diag(d)
+            res.obsp["meniscus_denoise_B"], res.obsp["meniscus_denoise_C"], res.obs["meniscus_denoise_d"] = W.B, W.C, W.d
     elif args.denoise:
         blocks = model.denoise_iter(res, axis="cells", chunk_rows=_slab_rows(res.n_vars)[1], **keys)
 

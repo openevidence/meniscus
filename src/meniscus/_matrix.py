@@ -1,8 +1,10 @@
 """Row-block streamed sparse matrix abstraction, contiguous group ordering, and 2^24-safe primitives."""
 from __future__ import annotations
 
-import math
+import ctypes
+import sys
 from typing import Iterator
+
 import numpy as np
 import scipy.sparse as sp
 import torch
@@ -71,6 +73,168 @@ def validate_sparse_data(data: np.ndarray) -> None:
         raise ValueError("Input count matrix contains negative values; raw non-negative counts are required.")
 
 
+def release_memory(device: torch.device, above: int = 4 << 30) -> None:
+    """Give graphics memory back that no tensor uses any more, if so much is held (4 GB) that others may lack it."""
+    if device.type == "cuda" and torch.cuda.memory_reserved(device) > above:
+        torch.cuda.empty_cache()
+
+
+def return_freed_pages() -> None:
+    """Give the system back what this process has freed: glibc keeps the pages of many small arrays, and what is made next lies on top."""
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform == "linux" else None
+    if trim is not None:
+        trim(0)
+
+
+class CompactCSR:
+    """Counts by row in three bytes each: whole numbers, their columns as uint16 and themselves as uint8.
+
+    Nothing is rounded: counts of 255 and more have the mark 255, and are kept apart as float32 with where they belong.
+    (More than 65,536 columns take int32, and six bytes.)  One billion counts need 2.8 GB instead of 7.5.
+    """
+
+    MARK = 255
+    WINDOW = 4_000_000                       # counts read or converted at once
+
+    def __init__(self, shape: tuple[int, int], indptr: np.ndarray, indices: np.ndarray, small: np.ndarray, large_at: np.ndarray, large: np.ndarray):
+        self.shape = (int(shape[0]), int(shape[1]))
+        self.indptr, self.indices, self.small, self.large_at, self.large = indptr, indices, small, large_at, large
+        self.nnz = int(indptr[-1])
+        self.dtype = np.dtype(np.float32)
+
+    @classmethod
+    def from_h5_group(cls, group, order: np.ndarray | None = None) -> "CompactCSR | None":
+        """The sparse matrix (CSR or CSC) of an AnnData file, read once from front to back; ``order``: rows of the file in the order in which they are kept.
+
+        None unless it holds whole numbers, not all of them 1, each place once: anything else is for the usual reader.
+        """
+        kind = group.attrs.get("encoding-type", "")
+        if kind not in ("csr_matrix", "csc_matrix"):
+            return None
+        n, genes = (int(v) for v in group.attrs["shape"])
+        data, minor, start = group["data"], group["indices"], np.asarray(group["indptr"][:], dtype=np.int64)
+        nnz, by_row = int(data.shape[0]), kind == "csr_matrix"
+        if len(start) != (n if by_row else genes) + 1 or not len(minor) == nnz == start[-1]:
+            return None
+        to = np.arange(n, dtype=np.int64)                                      # where every row of the file goes
+        if order is not None:
+            to[order] = np.arange(n, dtype=np.int64)
+        length = np.zeros(n, dtype=np.int64)
+        if by_row:
+            length[to] = np.diff(start)
+        else:
+            for a in range(0, nnz, cls.WINDOW):
+                length += np.bincount(to[minor[a:a + cls.WINDOW]], minlength=n)
+        indptr = np.concatenate([[0], np.cumsum(length)])
+        free = indptr[:-1].copy()                                              # next place in every row
+        indices = np.empty(nnz, dtype=np.uint16 if genes <= 1 << 16 else np.int32)
+        small, at, large, ones = np.empty(nnz, dtype=np.uint8), [], [], True
+        first = 0
+        while first < len(start) - 1:                                          # whole rows, or whole columns
+            last = max(first + 1, int(np.searchsorted(start, start[first] + cls.WINDOW, side="right")) - 1)
+            part = slice(int(start[first]), int(start[last]))
+            x, size, major = np.asarray(data[part], dtype=np.float32), np.diff(start[first:last + 1]), np.arange(first, last)
+            first = last
+            if not x.size:
+                continue
+            validate_sparse_data(x)
+            if x.min() <= 0 or np.any(x != np.rint(x)):
+                return None
+            ones &= x.max() == 1
+            if by_row:
+                column, begin = minor[part], indptr[to[major]]
+                place = np.arange(x.size) + np.repeat(begin - (start[major] - part.start), size)
+            else:
+                row = to[minor[part]]
+                by = np.argsort(row, kind="stable")                            # columns stay in their order
+                x, column = x[by], np.repeat(major, size)[by]
+                count = np.bincount(row, minlength=n)
+                some = np.flatnonzero(count)
+                place = np.arange(x.size) + np.repeat(free[some] - (np.cumsum(count[some]) - count[some]), count[some])
+                free += count
+            indices[place] = column
+            small[place] = np.minimum(x, cls.MARK).astype(np.uint8)
+            big = x >= cls.MARK
+            at.append(place[big]), large.append(x[big])
+        if ones:
+            return None
+        at, large = (np.concatenate(v) if v else np.empty(0) for v in (at, large))
+        by = np.argsort(at)
+        out = cls((n, genes), indptr, indices, small, at[by].astype(np.int64), large[by].astype(np.float32))
+        return out if out._sorted() else None
+
+    def tiles(self):
+        """Tiles of rows (first, last) with about ``WINDOW`` counts."""
+        first = 0
+        while first < self.shape[0]:
+            last = max(first + 1, int(np.searchsorted(self.indptr, self.indptr[first] + self.WINDOW, side="right")) - 1)
+            yield first, min(last, self.shape[0])
+            first = last
+
+    def _sorted(self) -> bool:
+        """Put the columns of every row in order; False if one is there twice."""
+        for a, b in self.tiles():
+            part = slice(int(self.indptr[a]), int(self.indptr[b]))
+            key = np.repeat(np.arange(b - a, dtype=np.int64), np.diff(self.indptr[a:b + 1])) * self.shape[1] + self.indices[part]
+            rising = np.diff(key) > 0
+            if rising.all():
+                continue
+            x, by = self._values(part), np.argsort(key, kind="stable")
+            if np.any(np.diff(key[by]) == 0):
+                return False
+            self.indices[part], self.small[part], x = self.indices[part][by], self.small[part][by], x[by]
+            low, high = np.searchsorted(self.large_at, (part.start, part.stop))
+            self.large_at[low:high] = part.start + np.flatnonzero(x >= self.MARK)
+            self.large[low:high] = x[x >= self.MARK]
+        return True
+
+    def _values(self, part: slice) -> np.ndarray:
+        x = self.small[part].astype(np.float32)
+        low, high = np.searchsorted(self.large_at, (part.start, part.stop))
+        x[self.large_at[low:high] - part.start] = self.large[low:high]
+        return x
+
+    def rows(self, ids: np.ndarray | slice, columns: np.ndarray | None = None, n_columns: int | None = None) -> sp.csr_matrix:
+        """Rows as a float32 CSR matrix, with the ``columns`` renumbered (-1: left out) if given."""
+        if isinstance(ids, slice):
+            part = slice(int(self.indptr[ids.start]), int(self.indptr[ids.stop]))
+            length, column, x = np.diff(self.indptr[ids.start:ids.stop + 1]), self.indices[part].astype(np.int32), self._values(part)
+        else:
+            length = self.indptr[ids + 1] - self.indptr[ids]
+            place = np.arange(length.sum()) + np.repeat(self.indptr[ids] - (np.cumsum(length) - length), length)
+            column, x = self.indices[place].astype(np.int32), self.small[place].astype(np.float32)
+            big = np.flatnonzero(self.small[place] == self.MARK)
+            x[big] = self.large[np.searchsorted(self.large_at, place[big])]
+        if columns is not None:
+            column = columns[column]
+            keep = column >= 0
+            if not keep.all():
+                row = np.repeat(np.arange(len(length)), length)[keep]
+                length, column, x = np.bincount(row, minlength=len(length)), column[keep], x[keep]
+        start = np.concatenate([[0], np.cumsum(length)]).astype(np.int32 if len(x) < 1 << 31 else np.int64)
+        return sp.csr_matrix((x, column, start), shape=(len(length), n_columns or self.shape[1]), copy=False)
+
+    def tocsr(self) -> sp.csr_matrix:
+        return self.rows(slice(0, self.shape[0]))
+
+    def on_device(self, first: int, last: int, device: torch.device, columns: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Rows as (row, column, value) on a graphics card, which unpacks them itself."""
+        part = slice(int(self.indptr[first]), int(self.indptr[last]))
+        length = torch.as_tensor(np.diff(self.indptr[first:last + 1]), device=device)
+        row = torch.repeat_interleave(torch.arange(last - first, dtype=torch.int32, device=device), length, output_size=part.stop - part.start)
+        column = self.indices[part]
+        column = torch.as_tensor(column.view(np.int16), device=device).to(torch.int32) & 0xFFFF if column.dtype == np.uint16 else torch.as_tensor(column, device=device)
+        x = torch.as_tensor(self.small[part], device=device).float()
+        low, high = np.searchsorted(self.large_at, (part.start, part.stop))
+        if high > low:
+            x[torch.as_tensor(self.large_at[low:high] - part.start, device=device)] = torch.as_tensor(self.large[low:high], device=device)
+        if columns is None:
+            return row, column, x
+        column = columns[column.long()]
+        keep = column >= 0
+        return (row, column, x) if bool(keep.all()) else (row[keep], column[keep], x[keep])
+
+
 class RowBlockMatrix:
     """Row-block streamed sparse matrix supporting in-memory CSR and backed AnnData/HDF5.
 
@@ -87,11 +251,12 @@ class RowBlockMatrix:
         device: torch.device,
         active_genes: np.ndarray | None = None,
         row_order: np.ndarray | None = None,
-        max_block_nnz: int = 60_000_000,
+        max_block_nnz: int | None = None,
         read_chunk_rows: int = 32_768,
     ):
         self.device = device
-        self.max_block_nnz = int(max_block_nnz)
+        self.max_block_nnz = int(max_block_nnz or 60_000_000)
+        self.scratch = 48 * self.max_block_nnz                                 # bytes that may be held besides the counts, whatever the size of the pieces below
         self.read_chunk_rows = int(read_chunk_rows)
         self.active_genes = active_genes
         if row_order is not None:
@@ -102,7 +267,8 @@ class RowBlockMatrix:
         else:
             self.row_order = None
 
-        self._is_csr = sp.isspmatrix_csr(source)
+        self._is_compact = isinstance(source, CompactCSR)
+        self._is_csr = sp.isspmatrix_csr(source) or self._is_compact
         self._source = source
         self.n_obs = int(len(self.row_order)) if self.row_order is not None else int(source.shape[0])
         if active_genes is not None:
@@ -116,34 +282,41 @@ class RowBlockMatrix:
             self._col_map = None
             self.n_vars = int(source.shape[1])
             self._all_active = True
+        self._col_map_dev = (
+            torch.as_tensor(self._col_map, dtype=torch.int32, device=self.device)
+            if self._is_compact and not self._all_active and self.device.type == "cuda"
+            else None
+        )
 
         # Precompute per-row nnz and block boundaries when CSR is in memory
         self._cached_single: tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._held_sample: tuple[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
         self._packed: tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._packed_enabled: bool = False
         self._row_cut: np.ndarray | None = None
         if self._is_csr:
             self._indptr = source.indptr
-            self._indices = source.indices
-            self._data = source.data
+            self._indices = None if self._is_compact else source.indices
+            self._data = None if self._is_compact else source.data
             if self.row_order is not None:
                 row_nnz = np.diff(self._indptr)[self.row_order]
             else:
                 row_nnz = np.diff(self._indptr)
             self.total_nnz = int(row_nnz.sum())
             self._row_nnz = row_nnz
+            if max_block_nnz is None and self.device.type == "cuda":           # the more there is besides, the smaller the pieces that share the card with it
+                self.max_block_nnz = 7_500_000 if self.total_nnz > 120_000_000 else 15_000_000 if self.total_nnz > 30_000_000 else 60_000_000
             # Precompute exact shard boundaries each with <= max_block_nnz nonzeros
+            self._row_cs = np.zeros(self.n_obs + 1, dtype=np.int64)
+            self._row_cs[1:] = np.cumsum(row_nnz, dtype=np.int64)
             self._blocks: list[tuple[int, int]] = []
             s0 = 0
             while s0 < self.n_obs:
-                # Advance greedily up to max_block_nnz (at least 1 row)
-                acc = 0
-                e0 = s0
-                while e0 < self.n_obs and (acc == 0 or acc + int(row_nnz[e0]) <= self.max_block_nnz):
-                    acc += int(row_nnz[e0])
-                    e0 += 1
-                self._blocks.append((s0, e0))
-                s0 = e0
+                e0 = int(np.searchsorted(self._row_cs, self._row_cs[s0] + self.max_block_nnz, side="right")) - 1
+                if e0 <= s0:
+                    e0 = s0 + 1
+                self._blocks.append((s0, min(self.n_obs, e0)))
+                s0 = min(self.n_obs, e0)
             if len(self._blocks) == 0:
                 self._blocks = [(0, 0)]
             if (
@@ -152,11 +325,11 @@ class RowBlockMatrix:
                 and 0 <= self.total_nnz < (1 << 31)
                 and len(self._blocks) >= 2
             ):
-                scratch = 48 * self.max_block_nnz
+                scratch = self.scratch
                 reclaim = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
                 free_mem = torch.cuda.mem_get_info(self.device)[0] + reclaim
                 need_bytes = 8 * (self.total_nnz + self.n_obs + 1)
-                if need_bytes <= min(max(scratch // 2, free_mem // 4), free_mem - scratch):
+                if need_bytes <= min(max(scratch // 2, free_mem // 16), free_mem - scratch):
                     self._row_cut = np.r_[0, np.cumsum(self._row_nnz, dtype=np.int64)]
                     self._packed_enabled = True
                     self._load_packed()
@@ -171,6 +344,8 @@ class RowBlockMatrix:
         """Extract [r0:r1) in (ordered) row space as clean float32 CSR with active genes (zero-copy fast path)."""
         if r1 <= r0:
             return sp.csr_matrix((0, self.n_vars), dtype=np.float32)
+        if self._is_compact:
+            return self._source.rows(slice(r0, r1) if self.row_order is None else self.row_order[r0:r1], None if self._all_active else self._col_map, self.n_vars)
         if self._is_csr:
             if self.row_order is None and self._all_active and self._data.dtype == np.float32 and self._source.has_canonical_format:
                 p0 = int(self._indptr[r0])
@@ -245,6 +420,11 @@ class RowBlockMatrix:
             torch.as_tensor(vals, dtype=torch.float32, device=self.device),
         )
 
+    def _device_coo(self, r0: int, r1: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._is_compact and self.row_order is None and self.device.type == "cuda":
+            return self._source.on_device(r0, r1, self.device, self._col_map_dev)
+        return self._csr_to_device_coo(self._extract_row_slice_csr(r0, r1))
+
     def _load_packed(self) -> None:
         """Load ordered active-gene CSR once onto CUDA as compact (ptr_i64, col_i32, val_f32)."""
         if self._packed is not None or not self._packed_enabled:
@@ -290,7 +470,7 @@ class RowBlockMatrix:
         return r0, r1, row_t, col_t, val_t
 
     def sample_csr_device(self, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Return zero-copy device CSR (indptr_i64, col_i32, val_f32) for [start:end) when GPU-resident, else None."""
+        """Return zero-copy device CSR (indptr_i64, col_i32, val_f32) for [start:end) if they fit on the graphics card, else None."""
         if end <= start or self.n_obs <= 0:
             return (
                 torch.zeros(max(end - start, 0) + 1, dtype=torch.long, device=self.device),
@@ -339,7 +519,20 @@ class RowBlockMatrix:
                     v_sub = v_sub[ok]
             indptr = torch.searchsorted(r_sub, torch.arange(end - start + 1, device=self.device, dtype=r_sub.dtype)).long()
             return indptr, c_sub, v_sub
-        return None
+        if self._held_sample is not None and self._held_sample[0] == (start, end):
+            return self._held_sample[1]
+        self._held_sample = None
+        if self.total_nnz < 0 or 8 * int(self._row_cs[end] - self._row_cs[start]) > self.scratch:
+            return None
+        # One sample at a time is held, as its rows are asked for again and again.
+        size, cols, values = [], [], []
+        for a, b, row, col, val in self.iter_row_range(start, end):
+            some = val != 0
+            size.append(torch.bincount(row[some], minlength=b - a))
+            cols.append(col[some])
+            values.append(val[some])
+        self._held_sample = (start, end), (torch.cat((torch.zeros(1, dtype=torch.long, device=self.device), torch.cat(size).cumsum(0))), torch.cat(cols), torch.cat(values))
+        return self._held_sample[1]
 
     def iter_blocks(self) -> Iterator[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Yield (r0, r1, row_loc_i32, col_i32, val_f32) on self.device for every shard."""
@@ -354,8 +547,7 @@ class RowBlockMatrix:
         for r0, r1 in self._blocks:
             if r1 <= r0:
                 continue
-            sub = self._extract_row_slice_csr(r0, r1)
-            row_loc, col, val = self._csr_to_device_coo(sub)
+            row_loc, col, val = self._device_coo(r0, r1)
             if len(self._blocks) == 1:
                 self._cached_single = (r0, r1, row_loc, col, val)
             yield r0, r1, row_loc, col, val
@@ -387,15 +579,12 @@ class RowBlockMatrix:
         s0 = start
         while s0 < end:
             if self._is_csr:
-                acc = 0
-                e0 = s0
-                while e0 < end and (acc == 0 or acc + int(self._row_nnz[e0]) <= self.max_block_nnz):
-                    acc += int(self._row_nnz[e0])
-                    e0 += 1
+                e0 = min(end, int(np.searchsorted(self._row_cs, self._row_cs[s0] + self.max_block_nnz, side="right")) - 1)
+                if e0 <= s0:
+                    e0 = min(end, s0 + 1)
             else:
                 e0 = min(end, s0 + self.read_chunk_rows)
-            sub = self._extract_row_slice_csr(s0, e0)
-            row_loc, col, val = self._csr_to_device_coo(sub)
+            row_loc, col, val = self._device_coo(s0, e0)
             yield s0, e0, row_loc, col, val
             s0 = e0
 
@@ -411,6 +600,8 @@ class RowBlockMatrix:
 
     def fetch_rows_csr(self, row_ids_np: np.ndarray) -> sp.csr_matrix:
         """Gather complete rows in ordered coordinates, using the active-gene basis."""
+        if self._is_compact:
+            return self._source.rows(np.asarray(row_ids_np) if self.row_order is None else self.row_order[row_ids_np], None if self._all_active else self._col_map, self.n_vars)
         if self._is_csr:
             src_ids = self.row_order[row_ids_np] if self.row_order is not None else row_ids_np
             sub = self._source[src_ids]
@@ -436,6 +627,7 @@ class RowBlockMatrix:
         return sub
 
     def clear_cache(self) -> None:
+        self._held_sample = None
         self._cached_single = None
         self._packed = None
         self._packed_enabled = False

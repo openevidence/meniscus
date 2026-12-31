@@ -6,6 +6,7 @@ import warnings
 from typing import Iterator
 import numpy as np
 import scipy.sparse as sp
+from scipy.sparse.linalg import LinearOperator
 import torch
 import os
 from contextlib import contextmanager
@@ -117,6 +118,47 @@ def _build_reversible_factors(
     C_sp.sort_indices()
     d = np.clip(L_safe * np.asarray(P1_s.power(2) @ (1.0 / s)).ravel(), 0.0, 1.0 - 1e-12)
     return B_sp, C_sp, d
+
+
+class ReversibleOperator(LinearOperator):
+    """Leave-self-out reversible co-neighbor operator ``K_loo = B @ C - diag(d)``, applied from its factors.
+
+    The same operator that ``denoise()`` applies, for any number of cells: its product has O(N k^2) nonzeros, its two
+    factors have O(N k). ``K_loo @ x`` takes vectors and matrices, ``K_loo.T`` is its transpose, and ``B``, ``C`` and
+    ``d`` are there for whoever needs rows or entries of it.
+    """
+
+    def __init__(self, B: sp.csr_matrix, C: sp.csr_matrix, d: np.ndarray):
+        self.B, self.C, self.d = B, C, d
+        super().__init__(dtype=np.float64, shape=B.shape)
+
+    def _matmat(self, X: np.ndarray) -> np.ndarray:
+        return self.B @ (self.C @ X) - self.d[:, None] * X
+
+    def _rmatmat(self, X: np.ndarray) -> np.ndarray:
+        return self.C.T @ (self.B.T @ X) - self.d[:, None] * X
+
+    def _matvec(self, x: np.ndarray) -> np.ndarray:
+        return self._matmat(np.reshape(x, (-1, 1)))
+
+    def _rmatvec(self, x: np.ndarray) -> np.ndarray:
+        return self._rmatmat(np.reshape(x, (-1, 1)))
+
+    def diagonal(self) -> np.ndarray:
+        """No cell is its own neighbour."""
+        return np.zeros(self.shape[0])
+
+    def sum(self, axis: int | None = None) -> np.ndarray | float:
+        """Sums of the rows (``axis=1``), of the columns (``axis=0``), or of everything, as of a matrix."""
+        by_row = self @ np.ones(self.shape[1])
+        return float(by_row.sum()) if axis is None else by_row if axis in (1, -1) else self.T @ np.ones(self.shape[0])
+
+    def tocsr(self) -> sp.csr_matrix:
+        """The operator as a sparse matrix, which has O(N k^2) nonzeros."""
+        product = (self.B @ self.C).tocsr()
+        whole = (product - sp.diags(product.diagonal(), format="csr")).tocsr().astype(np.float32)
+        whole.eliminate_zeros()
+        return whole
 
 
 def _to_device_csr64(M: sp.csr_matrix, device: torch.device) -> torch.Tensor:
@@ -445,7 +487,7 @@ def denoise_adaptive_manifold_eb(
     gene_indices: np.ndarray | None = None,
     chunk_rows: int = 2048,
     ambient_fraction: np.ndarray | None = None,
-) -> np.ndarray | tuple[sp.csr_matrix, np.ndarray]:
+) -> np.ndarray | tuple[sp.csr_matrix | ReversibleOperator, np.ndarray]:
     """Compute exact 2-source per-gene LOMO reversible co-neighbor denoised expression rates.
 
     ``theta_g`` and ``chunk_rows`` are retained for API compatibility.
@@ -458,13 +500,10 @@ def denoise_adaptive_manifold_eb(
     if return_sparse_operator:
         P_1, _ = _build_loo_transition_operator(Z_emb, device)
         _, _, L = _prepare_effective_counts(X_csr, batch_idx, phi_b)
-        if N <= 100_000 and Z_emb.shape[1] > 0:
-            L_safe = np.maximum(L, 1.0)
-            B_sp, C_sp, _ = _build_reversible_factors(P_1, L_safe, ambient_fraction=ambient_fraction)
-            K_sp = (B_sp @ C_sp).tocsr()
-            K_loo = (K_sp - sp.diags(K_sp.diagonal(), format="csr")).tocsr().astype(np.float32)
-            K_loo.eliminate_zeros()
-            return K_loo, L.astype(np.float32)
+        if Z_emb.shape[1] > 0:
+            B_sp, C_sp, d = _build_reversible_factors(P_1, np.maximum(L, 1.0), ambient_fraction=ambient_fraction)
+            K_loo = ReversibleOperator(B_sp, C_sp, d)
+            return (K_loo if N > 100_000 else K_loo.tocsr()), L.astype(np.float32)          # for more cells it is applied from its factors, as below
         return P_1, L.astype(np.float32)
 
     G_out = int(len(gene_indices)) if gene_indices is not None else G

@@ -14,7 +14,7 @@ import numpy as np
 import scipy.sparse as sp
 import torch
 
-from ._matrix import RowBlockMatrix, build_group_order, validate_sparse_data
+from ._matrix import CompactCSR, RowBlockMatrix, build_group_order, release_memory, validate_sparse_data
 from ._directmark import _compile_frozen_query, directmark_rate_svd, project_directmark_frozen
 from ._flow import fit_acquisition_flow, project_acquisition_flow_frozen
 from ._spectral import (
@@ -28,7 +28,7 @@ from ._spectral import (
 from ._ambient import ENOUGH, decontaminate_ambient_spike_slab_streamed, empties_from_profile, sorted_droplets, summarise_empties
 from ._doublet import score_doublets_nb_pu, gpu_batched_knn, build_ivf_index
 from ._occupancy import estimate_sample_occupancy_blocks
-from ._alignment import fast_kmeans_anchors, batch_unique_safe_align, project_align_known_batches
+from ._alignment import fast_kmeans_anchors, micro_states, batch_unique_safe_align, project_align_known_batches
 from ._denoising import _cuda_deterministic_scope, denoise_adaptive_manifold_eb, denoise_adaptive_manifold_eb_iter
 from ._io_10x import is_10x_source, read_10x
 from ._parallel import budgeted, thread_budget
@@ -75,12 +75,35 @@ def _is_anndata(obj: Any) -> bool:
     return hasattr(obj, "X") and hasattr(obj, "obs") and hasattr(obj, "var") and hasattr(obj, "obsm")
 
 
+def _useful_threads(data: Any, n_threads: int | None) -> int | None:
+    """One thread for less than 1,000 droplets: more would take longer to wait for each other than to work, many times so on a busy computer."""
+    shape = getattr(data, "shape", None)
+    return 1 if shape is not None and len(shape) and shape[0] < 1000 else n_threads
+
+
 def _is_h5ad_path(obj: Any) -> bool:
     return isinstance(obj, (str, os.PathLike)) and os.fspath(obj).lower().endswith(".h5ad")
 
 
-def _coerce_input(data: Any) -> tuple[Any, bool]:
-    """Load ``.pbx`` (local path, HTTP(S) URL, or PbxReader), ``.h5ad`` path, or Cell Ranger folder or ``.h5`` path seamlessly."""
+def _take_raw(adata: Any, layer: str | None) -> tuple[Any, str | None]:
+    """``layer="raw"`` means ``.raw``, unless a layer has that name: it becomes an AnnData of its own, with its genes, whose X is meant (None)."""
+    if layer != "raw" or "raw" in adata.layers:
+        return adata, layer
+    if adata.raw is None:
+        raise KeyError("layer='raw': the AnnData has neither a layer of that name nor a .raw attribute.")
+    return adata.raw.to_adata(), None
+
+
+def _is_scaled(X: Any) -> bool:
+    """Whether there are negative values at the beginning, as after ``scanpy.pp.scale``.  X: a matrix, or a sparse one in a file."""
+    first = X["data"][:65_536] if hasattr(X, "keys") else X.data[:65_536] if sp.issparse(X) else np.asarray(X[:64])
+    return first.size > 0 and first.dtype.kind in "fi" and bool((first < 0).any())
+
+
+def _coerce_input(data: Any, layer: str | None = None) -> tuple[Any, bool]:
+    """Load ``.pbx`` (local path, HTTP(S) URL, or PbxReader), ``.h5ad`` path, or Cell Ranger folder or ``.h5`` path seamlessly.
+
+    An ``.h5ad`` file whose X is scaled is read with the counts of its ``raw`` instead, and with a warning."""
     if is_pbx_source(data):
         try:
             return read_pbx(data, as_anndata=True), True
@@ -97,10 +120,77 @@ def _coerce_input(data: Any) -> tuple[Any, bool]:
                 "Reading '.h5ad' paths directly requires optional dependency 'anndata'; "
                 "install 'meniscus-sc[anndata]'."
             ) from exc
-        return ad.read_h5ad(os.fspath(data)), True
+        adata = ad.read_h5ad(os.fspath(data))
+        if layer is None and adata.raw is not None and adata.X is not None and _is_scaled(adata.X):
+            _warn_scaled()
+            adata = adata.raw.to_adata()
+        return adata, True
     if is_10x_source(data):
         return read_10x(data), True
     return data, False
+
+
+def _warn_scaled() -> None:
+    warnings.warn("X of the .h5ad input has negative values (scaled expression): the counts in its raw.X are used instead.", UserWarning, stacklevel=5)
+
+
+def _open_large_h5ad(path: str, layer: str | None, sample_key: str | None) -> tuple[Any, CompactCSR, np.ndarray | None] | None:
+    """A large ``.h5ad`` file whose counts are packed while they are read: its AnnData, the counts, and the order of the cells in them (None: as in the file).
+
+    The AnnData has everything that the file has. Its matrices (X, layers, raw) are read from the file when they are used, as
+    of a backed one; only the packed counts are in memory. None if the counts are not large, or not whole numbers stored
+    sparse: such a file is read as usual.
+    """
+    try:
+        import anndata as ad
+        import h5py
+        try:
+            from anndata.io import read_elem, sparse_dataset
+        except ImportError:
+            from anndata.experimental import read_elem, sparse_dataset
+    except ImportError:
+        return None
+    lazy = lambda g: sparse_dataset(g) if isinstance(g, h5py.Group) else g
+    f = h5py.File(path, "r")
+    kept = False
+    try:
+        if "X" not in f or any("encoding-type" not in f[k].attrs for k in ("obs", "var") if k in f):          # written by an old anndata
+            return None
+        where = "X" if layer is None else f"layers/{layer}"
+        scaled = layer is None and "raw/X" in f and _is_scaled(f["X"])
+        if scaled or (layer == "raw" and where not in f):
+            where = "raw/X"
+        group = f.get(where)
+        if not isinstance(group, h5py.Group) or "data" not in group or group["data"].shape[0] < _LARGE:
+            return None
+        obs = read_elem(f["obs"])
+        order = None
+        if sample_key is not None and sample_key in obs.columns:
+            samples = _normalize_batch_idx(obs[sample_key].astype(str).to_numpy(), len(obs))
+            if samples.max() > 0:
+                order = build_group_order(samples, int(samples.max()) + 1)[0]
+        counts = CompactCSR.from_h5_group(group, order)
+        if counts is None:
+            return None
+        if scaled:
+            _warn_scaled()
+        several = lambda key, read=read_elem: {name: read(f[key][name]) for name in f[key]} if key in f else {}
+        parts = dict(obs=obs, obsm=several("obsm"), obsp=several("obsp"), uns=read_elem(f["uns"]) if "uns" in f else {}, X=lazy(group))
+        if where == "raw/X":
+            parts |= dict(var=read_elem(f["raw/var"]), varm=several("raw/varm"))
+        else:
+            parts |= dict(X=lazy(f["X"]), var=read_elem(f["var"]), varm=several("varm"), varp=several("varp"), layers=several("layers", lazy))
+            if "raw/X" in f:
+                parts["raw"] = dict(X=lazy(f["raw/X"]), var=read_elem(f["raw/var"]), varm=several("raw/varm"))
+        adata = ad.AnnData(**parts)
+        kept = True
+        return adata, counts, order
+    finally:
+        if not kept:
+            f.close()
+
+
+_LARGE = 60_000_000              # nonzeros of an .h5ad file from which on its counts are packed as they are read
 
 
 def _align_query_anndata_genes(adata_q: Any, var_names_ref: np.ndarray | None, var_ids_ref: np.ndarray | None) -> Any:
@@ -307,6 +397,90 @@ def _recover_linear_f32_counts(X: sp.csr_matrix) -> tuple[sp.csr_matrix, bool]:
     return X_rec, True
 
 
+def _certify_log1p_f32_row_bits(bits_u32: np.ndarray) -> tuple[bool, np.ndarray | None]:
+    """Exact IEEE-754 binary32 expm1 rounding-interval certification with ULP-identifiability birthday guard."""
+    yf = bits_u32.view(np.float32)
+    max_log = 20.0
+    if yf[0] <= 0.0 or float(yf[-1]) > max_log:
+        return False, None
+    y64 = yf.astype(np.float64)
+    y_prev = np.nextafter(yf, np.float32(0.0)).astype(np.float64)
+    y_next = np.nextafter(yf, np.float32(np.inf)).astype(np.float64)
+    eps32 = float(np.finfo(np.float32).eps)
+    lo = np.expm1(np.maximum(y64 - 2.0 * (y64 - y_prev), 0.0)) / (1.0 + 2.0 * eps32)
+    hi = np.expm1(y64 + 2.0 * (y_next - y64)) / (1.0 - 2.0 * eps32)
+    vm = np.expm1(y64)
+    hw = 0.5 * (hi - lo)
+    ulp0 = float(hw[0])
+    if ulp0 <= 0.0:
+        return False, None
+    v0 = float(vm[0])
+    cands = [v0]
+    hi_small = 8.0 * v0
+    for k in range(1, len(vm)):
+        if vm[k] > hi_small:
+            break
+        diff = float(vm[k] - vm[k - 1])
+        if diff > 8.0 * float(hw[k] + hw[k - 1]):
+            cands.append(diff)
+    for div in (2, 3, 4):
+        hd = v0 / float(div)
+        if hd > 8.0 * ulp0:
+            cands.append(hd)
+    max_w = float(np.max(hi - lo))
+    for u in sorted(cands, reverse=True):
+        if u <= 8.0 * ulp0 or v0 > u * float(1 << 16) or float(vm[-1]) > u * float(1 << 20):
+            continue
+        if max_w >= 0.5 * u:
+            continue
+        m = np.rint(vm / u)
+        if float(m[0]) < 1.0:
+            continue
+        u_lo = float(np.max(lo / m))
+        u_hi = float(np.min(hi / m))
+        if u_lo <= u_hi:
+            u_mid = 0.5 * (u_lo + u_hi)
+            if np.array_equal(m, np.rint(vm / u_mid)):
+                return True, m.astype(np.float32)
+    return False, None
+
+
+def _recover_log1p_f32_counts(X: sp.csr_matrix) -> tuple[sp.csr_matrix | None, bool]:
+    """Invert certified per-cell binary32 log1p(s_i * count) back to exact integer counts (for rank, geometry and doublets; soup is not removed from log values)."""
+    if X.nnz == 0 or not np.issubdtype(X.dtype, np.floating):
+        return None, False
+    d32 = X.data.astype(np.float32, copy=False)
+    max_log = 20.0
+    if float(d32.max()) > max_log or np.array_equal(d32, np.rint(d32)):
+        return None, False
+    if X.dtype != np.float32 and not np.array_equal(X.data, d32.astype(X.dtype)):
+        return None, False
+    indptr = X.indptr
+    u32 = d32.view(np.uint32)
+    n_rows = X.shape[0]
+    n_multi = 0
+    row_maps: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for i in range(n_rows):
+        a, b = int(indptr[i]), int(indptr[i + 1])
+        if b <= a:
+            continue
+        lv = np.unique(u32[a:b])
+        if lv.size < 2:
+            continue
+        n_multi += 1
+        ok, mults = _certify_log1p_f32_row_bits(lv)
+        if not ok or mults is None:
+            return None, False
+        row_maps[i] = (lv, mults)
+    if n_multi == 0:
+        return None, False
+    out_data = np.ones(X.nnz, dtype=np.float32)
+    for i, (lv, mults) in row_maps.items():
+        a, b = int(indptr[i]), int(indptr[i + 1])
+        out_data[a:b] = mults[np.searchsorted(lv, u32[a:b])]
+    return sp.csr_matrix((out_data, X.indices, X.indptr), shape=X.shape), True
+
+
 def _maybe_recover_or_warn_counts(X_csr: sp.csr_matrix, *, warn: bool = True) -> sp.csr_matrix:
     """Recover exact integer counts from float32 linear normalization (e.g. unlogged normalize_total), else warn."""
     X_rec, recovered = _recover_linear_f32_counts(X_csr)
@@ -319,8 +493,14 @@ def _maybe_recover_or_warn_counts(X_csr: sp.csr_matrix, *, warn: bool = True) ->
                 stacklevel=4,
             )
         return X_rec
+    X_lrec, log_recovered = _recover_log1p_f32_counts(X_csr)
     if warn:
         _warn_if_non_integer(X_csr.data)
+    if log_recovered and X_lrec is not None:
+        X_wrap = sp.csr_matrix((X_csr.data, X_csr.indices, X_csr.indptr), shape=X_csr.shape, copy=False)
+        X_wrap.has_sorted_indices = X_csr.has_sorted_indices
+        X_wrap._meniscus_log1p_mol_csr = X_lrec
+        return X_wrap
     return X_csr
 
 
@@ -339,11 +519,16 @@ def _to_clean_csr(X: Any, check_non_int: bool = False, *, recover_linear: bool =
         X_csr = X.tocsr().astype(np.float32, copy=True)
         X_csr.sum_duplicates()
     else:
-        arr = np.asarray(X, dtype=np.float32)
-        validate_sparse_data(arr)
-        X_csr = sp.csr_matrix(arr)
+        arr, tiles = np.asarray(X), []
+        for a in range(0, max(len(arr), 1) if arr.ndim == 2 else 1, 8192):                 # tile by tile: no second dense copy
+            tile = np.asarray(arr[a:a + 8192] if arr.ndim == 2 else arr, dtype=np.float32)
+            validate_sparse_data(tile)
+            tiles.append(sp.csr_matrix(tile))
+        X_csr = tiles[0] if len(tiles) == 1 else sp.vstack(tiles, format="csr")
     validate_sparse_data(X_csr.data)
     X_csr.eliminate_zeros()
+    if max(X_csr.shape[1], X_csr.nnz) <= np.iinfo(np.int32).max:
+        X_csr.indices, X_csr.indptr = X_csr.indices.astype(np.int32, copy=False), X_csr.indptr.astype(np.int32, copy=False)
     if check_non_int or recover_linear:
         X_csr = _maybe_recover_or_warn_counts(X_csr, warn=check_non_int)
     return X_csr
@@ -361,7 +546,8 @@ def _backed_maybe_recover_linear(X_in: Any, *, warn: bool = False) -> tuple[Any,
         return X_in, False
     probe = _to_clean_csr(X_in[: min(n_tot, 256)], check_non_int=False, recover_linear=False)
     _, ok_probe = _recover_linear_f32_counts(probe)
-    if not ok_probe:
+    _, ok_lprobe = (None, False) if ok_probe else _recover_log1p_f32_counts(probe)
+    if not (ok_probe or ok_lprobe):
         return X_in, False
     full_csr = _backed_to_clean_csr(X_in)
     if getattr(full_csr, "_meniscus_linear_row_scale", None) is not None:
@@ -372,6 +558,10 @@ def _backed_maybe_recover_linear(X_in: Any, *, warn: bool = False) -> tuple[Any,
                 UserWarning,
                 stacklevel=3,
             )
+        return full_csr, True
+    if getattr(full_csr, "_meniscus_log1p_mol_csr", None) is not None:
+        if warn:
+            _warn_if_non_integer(full_csr.data)
         return full_csr, True
     return X_in, False
 
@@ -648,7 +838,7 @@ def _deepest_empty(cell_totals: np.ndarray) -> float:
 def _summarise_lanes(
     empty: Any, col_order: np.ndarray, lanes: list[tuple[np.ndarray | None, np.ndarray]], device: torch.device
 ) -> list[np.ndarray | None]:
-    """[2, genes] summary of the empty droplets of every lane (see ``summarise_empties``), genes in ``col_order``.
+    """[3, genes] summary of the empty droplets of every lane (see ``summarise_empties``), genes in ``col_order``.
 
     ``lanes``: which barcodes of ``empty`` belong to the lane (None: all of them), and the depths of the lane's cells. A lane
     without any counts gets None.
@@ -683,7 +873,7 @@ def _summarise_lanes(
                 sub = part(a)[use[a:a + step]].tocoo()
                 for i in range(0, sub.nnz, 8_000_000):
                     q = slice(i, i + 8_000_000)
-                    yield tuple(torch.as_tensor(x[q], device=device) for x in (sub.row.astype(np.int64), sub.col.astype(np.int64), sub.data))
+                    yield tuple(torch.as_tensor(x[q], device=device) for x in (sub.row.astype(np.int64) + a, sub.col.astype(np.int64), sub.data))          # every barcode has a number of its own
 
         found.append(summarise_empties(blocks, n_genes, device)[:, col_order])
         if device.type == "cuda":
@@ -692,7 +882,7 @@ def _summarise_lanes(
 
 
 def _summarise_empty_droplets(adata: Any | None, empty: Any, cell_totals: np.ndarray, device: torch.device, n_genes: int | None = None) -> np.ndarray:
-    """[2, genes] summary of all empty droplets together, genes in the order of ``adata.var_names`` (or of the counts, if they have no names)."""
+    """[3, genes] summary of all empty droplets together, genes in the order of ``adata.var_names`` (or of the counts, if they have no names)."""
     order = _empty_gene_order(adata, empty, int(adata.n_vars) if n_genes is None else n_genes)
     summary = _summarise_lanes(empty, order, [(None, cell_totals)], device)[0]
     if summary is None:
@@ -764,14 +954,14 @@ def _own_empties(mat: RowBlockMatrix, sample_starts: np.ndarray, occupied: np.nd
                 for i in range(0, row.numel(), 8_000_000):
                     q = slice(i, i + 8_000_000)
                     keep = use_t[row[q].long() + (r0 - a)]
-                    yield row[q][keep].long(), gene[q][keep].long(), x[q][keep]
+                    yield row[q][keep].long() + (r0 - a), gene[q][keep].long(), x[q][keep]
 
         found.append(summarise_empties(blocks, mat.n_vars, device))
     return found
 
 
 def _as_stack(empties: np.ndarray | list[np.ndarray | None] | None) -> np.ndarray | list[np.ndarray | None] | None:
-    """[samples, 2, genes] if every sample has a summary, None if no sample has one, else the list."""
+    """[samples, 3, genes] if every sample has a summary, None if no sample has one, else the list."""
     if not isinstance(empties, list):
         return empties
     lacking = [e is None for e in empties]
@@ -939,6 +1129,40 @@ class Meniscus:
                 round_counts=round_counts,
             )
 
+    def fit_embed(
+        self,
+        data: Any,
+        batch: Any | None = None,
+        sample_key: Any | None = None,
+        layer: str | None = None,
+        copy: bool = True,
+    ) -> np.ndarray:
+        """Fit the embedding alone, and return it: float32 [cells, ``K_star_``], with no column if the cells have no structure.
+
+        It is the embedding of ``fit_transform`` without the doublet scores and the cleaned counts, which take most of the time.
+        With one batch it is the same to the last bit; several are aligned without knowing which cells are likely doublets.
+        ``transform``, ``save`` and ``to_arrays`` work as after ``fit_transform``.
+
+        Parameters
+        ----------
+        data:
+            Raw counts: AnnData (also ``backed``), sparse or dense matrix, or a path to ``.h5ad``, ``.pbx`` or Cell Ranger output.
+        batch / sample_key:
+            Batches to align, and capture channels (None: the batches): a column of ``obs``, or one label for each cell.
+        copy:
+            If False, an AnnData also gets ``obsm['X_meniscus']``, ``obs['meniscus_occupancy']`` and ``obs['meniscus_is_empty']``.
+        """
+        keys = {}
+        for name, labels in (("batch", batch), ("sample", sample_key)):
+            if isinstance(labels, str) and (sp.issparse(data) or isinstance(data, np.ndarray)):
+                raise TypeError(f"{labels!r} names a column of obs, which a matrix has not: pass one label for each cell.")
+            keys[f"{name}_key" if isinstance(labels, str) else f"{name}_idx"] = labels
+        with thread_budget(_useful_threads(data, self.n_threads)), _cuda_deterministic_scope(self.device):
+            Z, occupancy, is_empty = self._fit_transform_impl(data, layer=layer, materialize_clean=False, embed_only=True, **keys)
+        if not copy and _is_anndata(data):
+            data.obsm["X_meniscus"], data.obs["meniscus_occupancy"], data.obs["meniscus_is_empty"] = Z, occupancy, is_empty
+        return Z
+
     def _fit_transform_impl(
         self,
         data: Any,
@@ -952,8 +1176,13 @@ class Meniscus:
         copy: bool = False,
         materialize_clean: bool = True,
         round_counts: bool = False,
+        embed_only: bool = False,
     ) -> Any:
-        data, _ = _coerce_input(data)
+        packed = None
+        if _is_h5ad_path(data):
+            lanes = None if sample_idx is not None else sample_key if sample_key is not None else batch_key if batch_idx is None else None
+            packed = _open_large_h5ad(os.fspath(data), layer, lanes)
+        data, from_path = (packed[0], True) if packed is not None else _coerce_input(data, layer)
         if empty_adata is not None:
             empty_adata, _ = _coerce_input(empty_adata)
         is_ad = _is_anndata(data)
@@ -963,9 +1192,14 @@ class Meniscus:
             is_backed = bool(getattr(data, "isbacked", False))
             if is_backed and copy:
                 raise ValueError("copy=True is not supported for backed AnnData; use copy=False or materialize first.")
-            adata = data.copy() if (copy and not is_backed) else data
-            X_raw_in = adata.layers[layer] if layer is not None else adata.X
-            if is_backed or _is_backed_matrix(X_raw_in):
+            adata, layer = (data, layer) if packed is not None else _take_raw(data, layer)
+            if copy and not is_backed and not from_path and adata is data:     # what was just read, or taken from .raw, is nobody else's
+                adata = data.copy()
+            X_raw_in = adata.layers[layer] if packed is None and layer is not None else adata.X
+            if packed is not None:
+                X_src = packed[1]
+                N_full, G_full = X_src.shape
+            elif is_backed or _is_backed_matrix(X_raw_in):
                 on_disk = True
                 X_maybe, bk_rec = _backed_maybe_recover_linear(X_raw_in, warn=True)
                 is_backed = not bk_rec
@@ -1014,7 +1248,17 @@ class Meniscus:
             raise ValueError(f"Input count matrix must be non-empty, got shape {(N_full, G_full)}")
 
         # Compute gene sums and cell totals in O(nnz) (streamed for backed datasets)
-        if not is_backed:
+        if packed is not None:
+            gene_sum, totals, row_colw, col_w = np.zeros(G_full), np.zeros(N_full), np.zeros(N_full), _row_fp_col_weights(G_full)
+            for a, b in X_src.tiles():
+                sub = X_src.rows(slice(a, b)).astype(np.float64)
+                gene_sum += np.asarray(sub.sum(axis=0)).ravel()
+                totals[a:b], row_colw[a:b] = np.asarray(sub.sum(axis=1)).ravel(), sub @ col_w
+            cell_totals = totals
+            if packed[2] is not None:                                          # back to the order of the file
+                back = np.argsort(packed[2])
+                cell_totals, row_colw = totals[back], row_colw[back]
+        elif not is_backed:
             gene_sum = np.asarray(X_src.sum(axis=0)).ravel()
             cell_totals = np.asarray(X_src.sum(axis=1)).ravel()
         else:
@@ -1100,7 +1344,11 @@ class Meniscus:
             s_idx_ord_np = sample_idx_np
             row_order = None
 
-        mat = RowBlockMatrix(X_src, device=device, active_genes=active_genes, row_order=row_order)
+        src_order = None if packed is not None and packed[2] is not None else row_order          # packed counts are in the order of the samples already
+        mat_src = RowBlockMatrix(X_src, device=device, active_genes=active_genes, row_order=src_order)
+        # Molecules behind log-normalized values, if they are certain, say what is a cell, a type and a doublet; cleaned are the values themselves
+        X_mol = getattr(X_src, "_meniscus_log1p_mol_csr", X_src)
+        mat = mat_src if X_mol is X_src else RowBlockMatrix(X_mol, device=device, active_genes=active_genes, row_order=src_order)
         b_idx = torch.as_tensor(b_idx_ord_np, dtype=torch.long, device=device)
         s_idx = torch.as_tensor(s_idx_ord_np, dtype=torch.long, device=device)
 
@@ -1111,8 +1359,8 @@ class Meniscus:
         occ_keep_np = (occ_w_np >= 0.5) if occ_active else None
         if occ_keep_np is not None and 50 <= int(occ_keep_np.sum()) < N_full:
             occ_keep_t = torch.as_tensor(occ_keep_np, dtype=torch.bool, device=device)
-            occ_row_order = (row_order[occ_keep_np] if row_order is not None else np.flatnonzero(occ_keep_np).astype(np.int64))
-            mat_occ = RowBlockMatrix(X_src, device=device, active_genes=active_genes, row_order=occ_row_order)
+            occ_row_order = (src_order[occ_keep_np] if src_order is not None else np.flatnonzero(occ_keep_np).astype(np.int64))
+            mat_occ = RowBlockMatrix(X_mol, device=device, active_genes=active_genes, row_order=occ_row_order)
             b_occ = b_idx[occ_keep_t] if b_idx is not None else None
             occ_counts_s = np.array([int(occ_keep_np[sample_starts[si] : sample_starts[si + 1]].sum()) for si in range(S)], dtype=np.int64)
             occ_starts = np.concatenate([[0], np.cumsum(occ_counts_s)])
@@ -1175,7 +1423,7 @@ class Meniscus:
         # 2. Pass 1: Fast streamed Anscombe-NB SVD -> aligned micro-states -> unconditional conditional phi_s & theta_g
         th_init = torch.full((G_act,), 10.0, dtype=torch.float32, device=device)
         p1 = _run_spectral(phi_cell, th_init, compute_null=False, K_fixed=30)
-        M_micro = max(2, min(128, int(round(math.sqrt(stat_n) * 0.5))))
+        M_micro = max(2, int(round(math.sqrt(stat_n) * 0.5)))
         Z_p1_stat = p1["Z"][occ_keep_t] if occ_keep_t is not None else p1["Z"]
         b_p1_stat = b_occ if occ_keep_t is not None else b_idx
         Z_for_theta = (
@@ -1203,41 +1451,47 @@ class Meniscus:
         K_star = spec_raw["K_star"]
         K_raw = spec_raw["K_raw"]
 
-        has_latent_structure = bool(K_star > 0)
-        if not has_latent_structure:
-            # Rank test detected no latent biological structure (K_raw == 0): emit (N, 0) Z with zero fabricated structure.
-            doublet_prob = torch.zeros(N_full, dtype=torch.float32, device=device)
-            dbl = {
-                "doublet_prob": doublet_prob,
+        def no_doublets() -> dict:
+            return {
+                "doublet_prob": torch.zeros(N_full, dtype=torch.float32, device=device),
                 "log_bf": torch.zeros(N_full, dtype=torch.float32, device=device),
                 "pi_d_batch": torch.zeros(S, dtype=torch.float32, device=device),
             }
+
+        def no_soup(X_clean: sp.csr_matrix | None) -> dict:
+            return {
+                "X_clean": X_clean,
+                "ambient_fraction": torch.zeros(N_full, dtype=torch.float32, device=device),
+                "estimated_ambient_fraction": torch.zeros(N_full, dtype=torch.float32, device=device),
+                "p_amb": torch.zeros((S, G_act), dtype=torch.float32, device=device),
+                "M_lin": 1,
+            }
+
+        has_latent_structure = bool(K_star > 0)
+        if not has_latent_structure:
+            # Rank test detected no latent biological structure (K_raw == 0): emit (N, 0) Z with zero fabricated structure.
+            dbl = no_doublets()
+            doublet_prob = dbl["doublet_prob"]
             if empties is not None:
                 # one homogeneous population: its lower edge alone bounds the soup
                 amb = decontaminate_ambient_spike_slab_streamed(
-                    mat, phi_cell, torch.zeros(N_full, dtype=torch.long, device=device), torch.ones(N_full, dtype=torch.float32, device=device),
+                    mat_src, phi_cell if mat is mat_src else torch.ones_like(phi_cell), torch.zeros(N_full, dtype=torch.long, device=device), torch.ones(N_full, dtype=torch.float32, device=device),
                     sample_starts, L_eff, theta_g, 1, S, G_act, G_full, active_idx,
                     empties=_as_stack(empties), materialize_clean=materialize_clean,
                 )
             else:
                 if materialize_clean:
                     X_clean_raw = (_backed_to_clean_csr(X_src) if is_backed else X_src.tocsr()).astype(np.float32).copy()
-                    if s_order is not None:
-                        X_clean_raw = X_clean_raw[s_order].tocsr()
+                    if src_order is not None:
+                        X_clean_raw = X_clean_raw[src_order].tocsr()
                 else:
                     X_clean_raw = None
-                amb = {
-                    "X_clean": X_clean_raw,
-                    "ambient_fraction": torch.zeros(N_full, dtype=torch.float32, device=device),
-                    "estimated_ambient_fraction": torch.zeros(N_full, dtype=torch.float32, device=device),
-                    "p_amb": torch.zeros((S, G_act), dtype=torch.float32, device=device),
-                    "M_lin": 1,
-                }
+                amb = no_soup(X_clean_raw)
             Z_final_ord = spec_raw["Z"]
             self.align_state_ = None
         else:
             # 4. Per-capture-channel PU Doublet Detection on frozen asinh-NB-Pearson basis (in-support BLS MPE)
-            dbl = score_doublets_nb_pu(mat, phi_s, spec_raw, sample_starts, S, G_act, seed=self.seed, occupancy=occ_t)
+            dbl = no_doublets() if embed_only else score_doublets_nb_pu(mat, phi_s, spec_raw, sample_starts, S, G_act, seed=self.seed, occupancy=occ_t)
             doublet_prob = dbl["doublet_prob"]
             singlet_w = (1.0 - doublet_prob).clamp(min=0.05)
 
@@ -1248,49 +1502,55 @@ class Meniscus:
 
             # The rate embedding depends on raw counts, not the ambient estimate.
             # On CPU release the projected marks before materializing clean counts.
-            spec_rate = rate_embedding() if device.type == "cpu" else None
+            # Presence (0/1) has no rate beyond the one that its own embedding, which is free of depth already, is about.
+            is_presence = spec_raw.get("emb_mode") == "binary_cloglog"
+            spec_rate = rate_embedding() if (device.type == "cpu" and not is_presence) else None
 
-            # 5. Cached Harmonic-JSD Lineage Hurdle-NB Sparse Ambient Decontamination (per physical capture channel)
-            Z_for_amb = (
-                batch_unique_safe_align(spec_raw["Z"], b_idx, singlet_w, B, n_rounds=3, seed=self.seed)
-                if B > 1
-                else spec_raw["Z"]
-            )
-            # Droplets without a cell tell what is in the soup, unless the caller did, and are no cell type of their own. (Not where all
-            # droplets are alike, above: there, only their depth would tell them from cells, and what they hold is no evidence of soup.)
-            drained = False
-            if mat_occ is not None:
-                totals_ord = cell_totals if row_order is None else cell_totals[row_order]
-                own = _own_empties(mat, sample_starts, occ_keep_np, totals_ord, device)
-                drained = any(e is not None for e in own)
-                if empties is None or isinstance(empties, list):
-                    empties = [mine if given is None else given for given, mine in zip(empties or [None] * S, own)]
-            amb_mat, amb_starts = (mat_occ, occ_starts) if drained else (mat, sample_starts)
-            for_amb = (lambda t: t[occ_keep_t]) if drained else (lambda t: t)
-            state_amb = sorted_droplets(amb_mat, for_amb(phi_cell), fast_kmeans_anchors(for_amb(Z_for_amb), max(M_micro, K_star + 1), seed=self.seed))          # K components tell K + 1 groups apart
-            M_amb = int(state_amb.max().item()) + 1
-            amb = decontaminate_ambient_spike_slab_streamed(
-                amb_mat, for_amb(phi_cell), state_amb, for_amb(singlet_w), amb_starts, for_amb(L_eff), theta_g, M_amb, S, G_act, G_full, active_idx,
-                empties=_as_stack(empties), materialize_clean=materialize_clean,
-            )
-            if drained:
-                amb = _put_back_empty_rows(amb, occ_keep_np, occ_w_np, totals_ord, X_src, row_order, device)
-            del Z_for_amb
+            # 5. Ambient RNA (per physical capture channel)
+            if embed_only:
+                amb = no_soup(None)
+            else:
+                Z_for_amb = (
+                    batch_unique_safe_align(spec_raw["Z"], b_idx, singlet_w, B, n_rounds=3, seed=self.seed)
+                    if B > 1
+                    else spec_raw["Z"]
+                )
+                # Droplets without a cell tell what is in the soup, unless the caller did, and are no cell type of their own. (Not where all
+                # droplets are alike, above: there, only their depth would tell them from cells, and what they hold is no evidence of soup.)
+                drained = False
+                if mat_occ is not None and mat is mat_src:
+                    totals_ord = cell_totals if row_order is None else cell_totals[row_order]
+                    own = _own_empties(mat, sample_starts, occ_keep_np, totals_ord, device)
+                    drained = any(e is not None for e in own)
+                    if empties is None or isinstance(empties, list):
+                        empties = [mine if given is None else given for given, mine in zip(empties or [None] * S, own)]
+                amb_mat, amb_starts = (mat_occ, occ_starts) if drained else (mat_src, sample_starts)
+                for_amb = (lambda t: t[occ_keep_t]) if drained else (lambda t: t)
+                phi_amb = phi_cell if mat is mat_src else torch.ones_like(phi_cell)
+                state_amb = sorted_droplets(amb_mat, for_amb(phi_amb), fast_kmeans_anchors(for_amb(Z_for_amb), max(micro_states(stat_n, K_star, 128), K_star + 1), seed=self.seed), theta_g, empties)          # K components tell K + 1 groups apart
+                M_amb = int(state_amb.max().item()) + 1
+                if mat_stat is not amb_mat:
+                    mat_stat.clear_cache()
+                release_memory(device)
+                amb = decontaminate_ambient_spike_slab_streamed(
+                    amb_mat, for_amb(phi_amb), state_amb, for_amb(singlet_w), amb_starts, for_amb(L_eff), theta_g, M_amb, S, G_act, G_full, active_idx,
+                    empties=_as_stack(empties), materialize_clean=materialize_clean,
+                )
+                if drained:
+                    amb = _put_back_empty_rows(amb, occ_keep_np, occ_w_np, totals_ord, X_src, src_order, device)
+                del Z_for_amb
+                release_memory(device)
 
             # 6. Depth-Invariant Rate Embedding Z_rate (globally centered log1p(X_eff * L_ref / L_eff) weighted
             #    by zero-constant Smyth-2004 gene weights) + Cross-Batch Alignment (decoupled from Z_snr above
             #    so rare-lineage detection and doublet calibration keep homoskedastic SNR while X_meniscus,
             #    transform(), integration, denoise(), and downstream tools get depth-invariant geometry).
-            if spec_rate is None:
-                spec_rate = rate_embedding()
-            spec_raw["Z"] = spec_rate["Z"]
-            spec_raw["U"] = spec_rate["U"]
-            spec_raw["S"] = spec_rate["S"]
-            spec_raw["V"] = spec_rate["V"]
-            spec_raw["cm_w"] = spec_rate["cm_w"]
-            spec_raw["w_g"] = spec_rate["w_g"]
-            spec_raw["emb_mode"] = spec_rate["emb_mode"]
-            spec_raw["dm_plan"] = spec_rate.get("dm_plan")
+            if is_presence:
+                spec_raw["dm_plan"] = None
+            else:
+                spec_rate = spec_rate or rate_embedding()
+                spec_raw |= {k: spec_rate.get(k) for k in ("Z", "U", "S", "V", "cm_w", "w_g", "emb_mode", "dm_plan")}
+                del spec_rate
             if spec_raw["dm_plan"] is not None:
                 _fl_comp = _compile_frozen_query(spec_raw["dm_plan"], spec_raw["V"])
                 _z_fl_stat, _fl_st = fit_acquisition_flow(mat_stat, phi_stat, spec_raw["dm_plan"], spec_raw["V"], compiled=_fl_comp)
@@ -1301,15 +1561,17 @@ class Meniscus:
                         spec_raw["Z"] = _z_fl_stat
                     spec_raw["flow_state"] = _fl_st
             if B > 1:
+                release_memory(device)
                 Z_final_ord, self.align_state_ = batch_unique_safe_align(
                     spec_raw["Z"], b_idx, singlet_w, B, n_rounds=10, seed=self.seed, return_state=True
                 )
             else:
                 Z_final_ord = spec_raw["Z"]
                 self.align_state_ = None
-        if mat_occ is not None:
-            mat_occ.clear_cache()
-        mat.clear_cache()
+        for m in (mat_occ, mat, mat_src):
+            if m is not None:
+                m.clear_cache()
+        release_memory(device)
 
         # Restore original cell order if sample grouping permuted rows
         if s_inv_order is not None:
@@ -1323,7 +1585,8 @@ class Meniscus:
             rho_i = amb["ambient_fraction"][inv_t].detach().cpu().numpy().astype(np.float32)
             est_rho_i = amb.get("estimated_ambient_fraction", amb["ambient_fraction"])[inv_t].detach().cpu().numpy().astype(np.float32)
             occ_w_out = occ_w_np[s_inv_order].astype(np.float32)
-            X_clean = amb["X_clean"][s_inv_order].tocsr() if amb["X_clean"] is not None else None
+            X_clean = amb.pop("X_clean")
+            X_clean = X_clean[s_inv_order].tocsr() if X_clean is not None else None
         else:
             Z_final = Z_final_ord
             dbl_log_bf = dbl["log_bf"]
@@ -1365,11 +1628,12 @@ class Meniscus:
         self.var_ids_ = np.asarray(adata.var["gene_id"].astype(str), dtype=str) if (is_ad and "gene_id" in adata.var.columns) else None
         self.theta_g_ = theta_g.detach()
         self.theta_full_ = theta_full
-        self.ambient_fraction_ = rho_i
-        self.estimated_ambient_fraction_ = est_rho_i
+        self.ambient_fraction_, self.estimated_ambient_fraction_ = (None, None) if embed_only else (rho_i, est_rho_i)
         self._fit_csr_fp_ = (
             _fingerprint_from_row_vecs(N_full, G_full, bk_nz, cell_totals, bk_row_colw)
             if is_backed
+            else _fingerprint_from_row_vecs(N_full, G_full, X_src.nnz, cell_totals, row_colw)
+            if packed is not None
             else (_csr_row_fingerprint(X_src, cell_totals) if sp.issparse(X_src) else None)
         )
         self._fit_clean_fp_ = _csr_row_fingerprint(X_clean) if (X_clean is not None and sp.issparse(X_clean)) else None
@@ -1480,7 +1744,9 @@ class Meniscus:
         self.fitted_ = True
 
         self.occupancy_ = occ_w_out
-        Z_np = Z_final.detach().cpu().numpy().astype(np.float32)
+        Z_np = np.ascontiguousarray(Z_final.detach().cpu().numpy(), dtype=np.float32)
+        if embed_only:
+            return Z_np, occ_w_out, (occ_w_out < 0.5) | (cell_totals <= 0)
         dbl_prob_np = doublet_prob.detach().cpu().numpy().astype(np.float32)
         dbl_score_np = dbl_log_bf.detach().cpu().numpy().astype(np.float32)
         pred_dbl_np = dbl_prob_np >= 0.5
@@ -1505,7 +1771,7 @@ class Meniscus:
             shas = [r.get("provenance_sha256") for r in records if isinstance(r, Mapping)] + [adata.uns.get("provenance_sha256")]
             up_prov = next((sha for sha in shas if isinstance(sha, str) and sha), "")
         from . import __version__ as _meniscus_ver
-        _nnz_prov = int(X_src.nnz) if sp.issparse(X_src) else int(n_raw_bc * G_full)
+        _nnz_prov = int(X_src.nnz) if sp.issparse(X_src) or packed is not None else int(n_raw_bc * G_full)
         _prov_payload = f"{up_prov}|meniscus:{_meniscus_ver}|{N_full}x{G_full}:{_nnz_prov}:{tot_umi_f64:.6f}|{n_occ_bc}|{n_dbl_removed}|{amb_umi_frac:.8f}"
         meniscus_prov = hashlib.sha256(_prov_payload.encode("utf-8")).hexdigest()
 
@@ -1625,8 +1891,10 @@ class Meniscus:
         if not self.fitted_:
             raise RuntimeError("Meniscus instance is not fitted yet. Call fit_transform first.")
 
-        data_new, from_path = _coerce_input(data_new)
+        data_new, from_path = _coerce_input(data_new, layer)
         is_ad = _is_anndata(data_new)
+        if is_ad:
+            data_new, layer = _take_raw(data_new, layer)
         if is_ad and from_path:
             data_new = _align_query_anndata_genes(data_new, self.var_names_, getattr(self, "var_ids_", None))
         is_backed = False
@@ -1638,6 +1906,8 @@ class Meniscus:
         else:
             adata_q = None
             X_src = (_backed_maybe_recover_linear(data_new, warn=False)[0] if _is_backed_matrix(data_new) else _to_clean_csr(data_new))
+
+        X_src = getattr(X_src, "_meniscus_log1p_mol_csr", X_src)
 
         if int(X_src.shape[1]) != self.n_vars_full_:
             raise ValueError(
@@ -1984,7 +2254,9 @@ class Meniscus:
             raise RuntimeError("Meniscus instance is not fitted yet. Call fit_transform first.")
 
         from_pbx = is_pbx_source(data)
-        data, from_path = _coerce_input(data)
+        data, from_path = _coerce_input(data, layer)
+        if _is_anndata(data):
+            data, layer = _take_raw(data, layer)
         if _is_anndata(data) and from_path:
             data = _align_query_anndata_genes(data, self.var_names_, getattr(self, "var_ids_", None))
         use_sample = (sample_key is not None) or (sample_idx is not None)
@@ -2155,9 +2427,9 @@ class Meniscus:
         or exact row-order fingerprint match to the fitted matrix). Passing an explicit ``Z`` override
         skips ambient weighting and uses effective depth ``L_j`` alone.
 
-        When ``return_sparse_operator=True``, returns ``(K_loo, L)`` for ``N <= 100,000``
-        (zero-diagonal leave-self-out reversible co-neighbor operator) and ``(P_1, L)``
-        for ``N > 100,000`` to bound sparse memory.
+        When ``return_sparse_operator=True``, returns ``(K_loo, L)``: the zero-diagonal leave-self-out reversible
+        co-neighbor operator, a sparse matrix for ``N <= 100,000`` and above that the same operator as a
+        ``scipy.sparse.linalg.LinearOperator`` that applies its two sparse factors (O(N k) memory).
         """
         X_csr, Z_use, b_np, phi_use, gene_indices, csr_fp, data_coerced = self._resolve_denoise_inputs(
             data, layer, batch_key, batch_idx, Z, genes, sample_key=sample_key, sample_idx=sample_idx
@@ -2265,12 +2537,21 @@ class Meniscus:
 
     def save(self, path: str | pathlib.Path) -> pathlib.Path:
         """Save fitted Meniscus reference state to a portable, device-agnostic .npz archive (no pickle)."""
-        if not self.fitted_:
-            raise RuntimeError("Cannot save an unfitted Meniscus model.")
+        arrays = self.to_arrays()
         out_path = pathlib.Path(path)
         if out_path.suffix != ".npz":
             out_path = out_path.with_suffix(".npz")
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(out_path, **arrays)
+        return out_path
+
+    def to_arrays(self) -> dict[str, np.ndarray | str]:
+        """The fitted model as a flat dict of numpy arrays and one JSON string (``meta_json``), as ``save`` writes it.
+
+        It can be kept in ``adata.uns`` and written with the AnnData; ``Meniscus.from_arrays`` makes the model of it again.
+        """
+        if not self.fitted_:
+            raise RuntimeError("Cannot save an unfitted Meniscus model.")
 
         def _enc_map(m):
             if m is None:
@@ -2301,7 +2582,6 @@ class Meniscus:
             "fit_clean_fp": getattr(self, "_fit_clean_fp_", None),
         }
         arrays = {
-            "meta_json": np.array(json.dumps(meta), dtype=np.str_),
             "V": self.spec_state_["V"].detach().cpu().numpy().astype(np.float32),
             "S": self.spec_state_["S"].detach().cpu().numpy().astype(np.float32),
             "cm_w": self.spec_state_["cm_w"].detach().cpu().numpy().astype(np.float32),
@@ -2325,11 +2605,11 @@ class Meniscus:
         dm_plan = self.spec_state_.get("dm_plan")
         if dm_plan is not None:
             meta["dm_mode"] = str(dm_plan["mode"])
+            meta["dm_law"] = str(dm_plan["law"])
             meta["dm_R"] = float(dm_plan["R"])
             meta["dm_lo"] = float(dm_plan["lo"])
             meta["dm_hi"] = float(dm_plan["hi"])
             meta["dm_n_nodes"] = int(dm_plan["n_nodes"])
-            arrays["meta_json"] = np.array(json.dumps(meta), dtype=np.str_)
             for k_dm in ("m", "v", "W_cheb", "B_cheb", "H_mean", "mu_w", "w_e", "B_w"):
                 arrays[f"dm_{k_dm}"] = dm_plan[k_dm].detach().cpu().numpy().astype(np.float64)
             for idx_a, a_t in enumerate(dm_plan["A"]):
@@ -2343,7 +2623,6 @@ class Meniscus:
             meta["align_sigma"] = float(align_st["sigma"])
             meta["align_M_al"] = int(align_st["M_al"])
             meta["align_scale_1d"] = float(align_st.get("scale_1d", 1.0))
-            arrays["meta_json"] = np.array(json.dumps(meta), dtype=np.str_)
             for k_al in ("Y_blk", "beta_bm", "beta_bar_b", "div_pen"):
                 arrays[f"align_{k_al}"] = align_st[k_al].detach().cpu().numpy().astype(np.float32)
         for attr_name, key_pfx in (("_ivf_z_ref_", "ivf_z"), ("_ivf_raw_ref_", "ivf_raw")):
@@ -2356,8 +2635,7 @@ class Meniscus:
         if ood_st is not None:
             for k_o, v_o in ood_st.items():
                 arrays[f"ood_{k_o}"] = v_o.detach().cpu().numpy().astype(np.float32)
-        np.savez(out_path, **arrays)
-        return out_path
+        return arrays | {"meta_json": json.dumps(meta)}
 
     @classmethod
     def load(cls, path: str | pathlib.Path, device: str | torch.device = "auto") -> "Meniscus":
@@ -2366,113 +2644,124 @@ class Meniscus:
         if not in_path.exists() and in_path.with_suffix(".npz").exists():
             in_path = in_path.with_suffix(".npz")
         with np.load(in_path, allow_pickle=False) as data:
-            meta = json.loads(str(data["meta_json"].item()))
-            m = cls(device=device, seed=int(meta["seed"]))
-            dev = m.device
+            return cls.from_arrays(data, device=device)
 
-            def _dec_map(raw):
-                if raw is None:
-                    return None
-                return {(int(k) if is_int else str(k)): int(v) for k, v, is_int in raw}
+    @classmethod
+    def from_arrays(cls, data: Mapping, device: str | torch.device = "auto") -> "Meniscus":
+        """The model that ``to_arrays`` was called on, on any device."""
+        meta = json.loads(str(np.asarray(data["meta_json"]).item()))
+        m = cls(device=device, seed=int(meta["seed"]))
+        dev = m.device
 
-            if "p_glob" not in data:
-                raise ValueError("Incompatible pre-v0.8.0 Meniscus checkpoint (missing p_glob); refit with v0.8.0+.")
-            m.batch_key_ = meta.get("batch_key")
-            m.sample_key_ = meta.get("sample_key")
-            m.spec_state_ = {
-                "V": torch.as_tensor(data["V"], dtype=torch.float32, device=dev),
-                "S": torch.as_tensor(data["S"], dtype=torch.float32, device=dev),
-                "cm_w": torch.as_tensor(data["cm_w"], dtype=torch.float32, device=dev),
-                "w_g": torch.as_tensor(data["w_g"], dtype=torch.float32, device=dev),
-                "p_glob": torch.as_tensor(data["p_glob"], dtype=torch.float32, device=dev),
-                "Z": torch.as_tensor(data["Z_raw"], dtype=torch.float32, device=dev),
-                "th_med": float(meta["th_med"]),
-                "L_ref": float(meta["L_ref"]),
-                "K_star": int(meta["K_star"]),
-                "K_raw": int(meta["K_raw"]),
-                "tau_null": float(meta.get("tau_null", 0.0)),
-                "n_selected_genes": int(meta.get("n_selected_genes", 0)),
-                "emb_mode": str(meta.get("emb_mode", "asinh_pearson")),
+        def _dec_map(raw):
+            if raw is None:
+                return None
+            return {(int(k) if is_int else str(k)): int(v) for k, v, is_int in raw}
+
+        if "p_glob" not in data:
+            raise ValueError("Incompatible pre-v0.8.0 Meniscus checkpoint (missing p_glob); refit with v0.8.0+.")
+        m.batch_key_ = meta.get("batch_key")
+        m.sample_key_ = meta.get("sample_key")
+        m.spec_state_ = {
+            "V": torch.as_tensor(data["V"], dtype=torch.float32, device=dev),
+            "S": torch.as_tensor(data["S"], dtype=torch.float32, device=dev),
+            "cm_w": torch.as_tensor(data["cm_w"], dtype=torch.float32, device=dev),
+            "w_g": torch.as_tensor(data["w_g"], dtype=torch.float32, device=dev),
+            "p_glob": torch.as_tensor(data["p_glob"], dtype=torch.float32, device=dev),
+            "Z": torch.as_tensor(data["Z_raw"], dtype=torch.float32, device=dev),
+            "th_med": float(meta["th_med"]),
+            "L_ref": float(meta["L_ref"]),
+            "K_star": int(meta["K_star"]),
+            "K_raw": int(meta["K_raw"]),
+            "tau_null": float(meta.get("tau_null", 0.0)),
+            "n_selected_genes": int(meta.get("n_selected_genes", 0)),
+            "emb_mode": str(meta.get("emb_mode", "asinh_pearson")),
+        }
+        if meta.get("emb_mode") == "rate_log1p" and "dm_mode" in meta and "dm_m" in data:
+            m.spec_state_["dm_plan"] = {
+                "mode": str(meta["dm_mode"]),
+                "law": str(meta.get("dm_law", "gamma_poisson")),           # not written before 0.23
+                "R": float(meta["dm_R"]),
+                "lo": float(meta["dm_lo"]),
+                "hi": float(meta["dm_hi"]),
+                "n_nodes": int(meta["dm_n_nodes"]),
+                "m": torch.as_tensor(data["dm_m"], dtype=torch.float64, device=dev),
+                "v": torch.as_tensor(data["dm_v"], dtype=torch.float64, device=dev),
+                "A": tuple(torch.as_tensor(data[f"dm_A{i}"], dtype=torch.float64, device=dev) for i in range(3)),
+                "W_cheb": torch.as_tensor(data["dm_W_cheb"], dtype=torch.float64, device=dev),
+                "B_cheb": torch.as_tensor(data["dm_B_cheb"], dtype=torch.float64, device=dev),
+                "H_mean": torch.as_tensor(data["dm_H_mean"], dtype=torch.float64, device=dev),
+                "mu_w": torch.as_tensor(data["dm_mu_w"], dtype=torch.float64, device=dev),
+                "w_e": torch.as_tensor(data["dm_w_e"], dtype=torch.float64, device=dev),
+                "B_w": torch.as_tensor(data["dm_B_w"], dtype=torch.float64, device=dev),
             }
-            if meta.get("emb_mode") == "rate_log1p" and "dm_mode" in meta and "dm_m" in data.files:
-                m.spec_state_["dm_plan"] = {
-                    "mode": str(meta["dm_mode"]),
+            if "flow_U" in data:
+                m.spec_state_["flow_state"] = {
+                    "m_u": torch.as_tensor(data["flow_m_u"], dtype=torch.float64, device=dev),
+                    "b_u": torch.as_tensor(data["flow_b_u"], dtype=torch.float64, device=dev),
+                    "rate": torch.as_tensor(data["flow_rate"], dtype=torch.float64, device=dev),
+                    "U": torch.as_tensor(data["flow_U"], dtype=torch.float64, device=dev),
                     "R": float(meta["dm_R"]),
-                    "lo": float(meta["dm_lo"]),
-                    "hi": float(meta["dm_hi"]),
-                    "n_nodes": int(meta["dm_n_nodes"]),
-                    "m": torch.as_tensor(data["dm_m"], dtype=torch.float64, device=dev),
-                    "v": torch.as_tensor(data["dm_v"], dtype=torch.float64, device=dev),
-                    "A": tuple(torch.as_tensor(data[f"dm_A{i}"], dtype=torch.float64, device=dev) for i in range(3)),
-                    "W_cheb": torch.as_tensor(data["dm_W_cheb"], dtype=torch.float64, device=dev),
-                    "B_cheb": torch.as_tensor(data["dm_B_cheb"], dtype=torch.float64, device=dev),
-                    "H_mean": torch.as_tensor(data["dm_H_mean"], dtype=torch.float64, device=dev),
-                    "mu_w": torch.as_tensor(data["dm_mu_w"], dtype=torch.float64, device=dev),
-                    "w_e": torch.as_tensor(data["dm_w_e"], dtype=torch.float64, device=dev),
-                    "B_w": torch.as_tensor(data["dm_B_w"], dtype=torch.float64, device=dev),
                 }
-                if "flow_U" in data.files:
-                    m.spec_state_["flow_state"] = {
-                        "m_u": torch.as_tensor(data["flow_m_u"], dtype=torch.float64, device=dev),
-                        "b_u": torch.as_tensor(data["flow_b_u"], dtype=torch.float64, device=dev),
-                        "rate": torch.as_tensor(data["flow_rate"], dtype=torch.float64, device=dev),
-                        "U": torch.as_tensor(data["flow_U"], dtype=torch.float64, device=dev),
-                        "R": float(meta["dm_R"]),
-                    }
-            m.Z_ref_ = torch.as_tensor(data["Z_ref"], dtype=torch.float32, device=dev)
-            m.active_genes_ = np.asarray(data["active_genes"], dtype=bool)
-            m.n_vars_full_ = int(meta["n_vars_full"])
-            m.var_names_ = np.asarray(data["var_names"], dtype=str) if meta.get("has_var_names") else None
-            m.var_ids_ = np.asarray(data["var_ids"], dtype=str) if ("var_ids" in data.files) else None
-            m.theta_g_ = torch.as_tensor(data["theta_g"], dtype=torch.float32, device=dev)
-            m.theta_full_ = np.asarray(data["theta_full"], dtype=np.float32)
-            m.ambient_fraction_ = np.asarray(data["ambient_fraction"], dtype=np.float32) if "ambient_fraction" in data.files else None
-            m._fit_csr_fp_ = meta.get("fit_csr_fp")
-            m._fit_clean_fp_ = meta.get("fit_clean_fp")
-            m.phi_b_ = np.asarray(data["phi_b"], dtype=np.float32)
-            m.phi_s_ = np.asarray(data["phi_s"], dtype=np.float32)
-            m.p_amb_ = torch.as_tensor(data["p_amb"], dtype=torch.float32, device=dev)
-            m.K_star_ = int(meta["K_star"])
-            m.K_raw_ = int(meta["K_raw"])
-            m.has_latent_structure_ = bool(meta.get("has_latent_structure", m.K_star_ > 0))
-            m.M_lin_ = int(meta["M_lin"])
-            m.batch_label_map_ = _dec_map(meta.get("batch_label_map"))
-            m.sample_label_map_ = _dec_map(meta.get("sample_label_map"))
-            m._ivf_z_ref_ = None
-            m._ivf_raw_ref_ = None
-            for attr_name, key_pfx, ref_t in (
-                ("_ivf_z_ref_", "ivf_z", m.Z_ref_),
-                ("_ivf_raw_ref_", "ivf_raw", m.spec_state_["Z"]),
-            ):
-                if f"{key_pfx}_centroids" in data.files:
-                    ro = torch.as_tensor(data[f"{key_pfx}_ref_ord"], dtype=torch.long, device=dev)
-                    setattr(m, attr_name, {
-                        "centroids": torch.as_tensor(data[f"{key_pfx}_centroids"], dtype=torch.float32, device=dev),
-                        "ref_ord": ro,
-                        "X_ref_ord": ref_t[ro],
-                        "list_starts": np.asarray(data[f"{key_pfx}_list_starts"], dtype=np.int64),
-                    })
-            if "align_Y_blk" in data and "align_beta_bm" in data:
-                m.align_state_ = {
-                    "Y_blk": torch.as_tensor(data["align_Y_blk"], dtype=torch.float32, device=dev),
-                    "beta_bm": torch.as_tensor(data["align_beta_bm"], dtype=torch.float32, device=dev),
-                    "beta_bar_b": torch.as_tensor(data["align_beta_bar_b"], dtype=torch.float32, device=dev),
-                    "div_pen": torch.as_tensor(data["align_div_pen"], dtype=torch.float32, device=dev),
-                    "sigma": float(meta.get("align_sigma", 0.1)),
-                    "M_al": int(meta.get("align_M_al", int(data["align_Y_blk"].shape[0]))),
-                    "scale_1d": float(meta.get("align_scale_1d", 1.0)),
-                }
-            else:
-                m.align_state_ = None
-            # Derived state: existing checkpoint files need no new fields.
-            if "ood_d_ref_local" in data.files:
-                m._ood_ref_state_ = {
-                    k_o: torch.as_tensor(data[f"ood_{k_o}"], dtype=torch.float32, device=dev)
-                    for k_o in ("d_ref_local", "d_raw_ref_local", "P_ref_k", "h_med_k", "h_mad_k")
-                    if f"ood_{k_o}" in data.files
-                }
-            else:
-                m._ood_ref_state_ = None
-            m._query_response_ = None
-            m.fitted_ = True
-            return m
+        m.Z_ref_ = torch.as_tensor(data["Z_ref"], dtype=torch.float32, device=dev)
+        m.active_genes_ = np.asarray(data["active_genes"], dtype=bool)
+        m.n_vars_full_ = int(meta["n_vars_full"])
+        m.var_names_ = np.asarray(data["var_names"], dtype=str) if meta.get("has_var_names") else None
+        m.var_ids_ = np.asarray(data["var_ids"], dtype=str) if ("var_ids" in data) else None
+        m.theta_g_ = torch.as_tensor(data["theta_g"], dtype=torch.float32, device=dev)
+        m.theta_full_ = np.asarray(data["theta_full"], dtype=np.float32)
+        m.ambient_fraction_ = np.asarray(data["ambient_fraction"], dtype=np.float32) if "ambient_fraction" in data else None
+        m._fit_csr_fp_ = meta.get("fit_csr_fp")
+        m._fit_clean_fp_ = meta.get("fit_clean_fp")
+        m.phi_b_ = np.asarray(data["phi_b"], dtype=np.float32)
+        m.phi_s_ = np.asarray(data["phi_s"], dtype=np.float32)
+        m.p_amb_ = torch.as_tensor(data["p_amb"], dtype=torch.float32, device=dev)
+        m.K_star_ = int(meta["K_star"])
+        m.K_raw_ = int(meta["K_raw"])
+        m.has_latent_structure_ = bool(meta.get("has_latent_structure", m.K_star_ > 0))
+        m.M_lin_ = int(meta["M_lin"])
+        m.batch_label_map_ = _dec_map(meta.get("batch_label_map"))
+        m.sample_label_map_ = _dec_map(meta.get("sample_label_map"))
+        m._ivf_z_ref_ = None
+        m._ivf_raw_ref_ = None
+        for attr_name, key_pfx, ref_t in (
+            ("_ivf_z_ref_", "ivf_z", m.Z_ref_),
+            ("_ivf_raw_ref_", "ivf_raw", m.spec_state_["Z"]),
+        ):
+            if f"{key_pfx}_centroids" in data:
+                ro = torch.as_tensor(data[f"{key_pfx}_ref_ord"], dtype=torch.long, device=dev)
+                setattr(m, attr_name, {
+                    "centroids": torch.as_tensor(data[f"{key_pfx}_centroids"], dtype=torch.float32, device=dev),
+                    "ref_ord": ro,
+                    "X_ref_ord": ref_t[ro],
+                    "list_starts": np.asarray(data[f"{key_pfx}_list_starts"], dtype=np.int64),
+                })
+        if "align_Y_blk" in data and "align_beta_bm" in data:
+            m.align_state_ = {
+                "Y_blk": torch.as_tensor(data["align_Y_blk"], dtype=torch.float32, device=dev),
+                "beta_bm": torch.as_tensor(data["align_beta_bm"], dtype=torch.float32, device=dev),
+                "beta_bar_b": torch.as_tensor(data["align_beta_bar_b"], dtype=torch.float32, device=dev),
+                "div_pen": torch.as_tensor(data["align_div_pen"], dtype=torch.float32, device=dev),
+                "sigma": float(meta.get("align_sigma", 0.1)),
+                "M_al": int(meta.get("align_M_al", int(data["align_Y_blk"].shape[0]))),
+                "scale_1d": float(meta.get("align_scale_1d", 1.0)),
+            }
+        else:
+            m.align_state_ = None
+        # Derived state: existing checkpoint files need no new fields.
+        if "ood_d_ref_local" in data:
+            m._ood_ref_state_ = {
+                k_o: torch.as_tensor(data[f"ood_{k_o}"], dtype=torch.float32, device=dev)
+                for k_o in ("d_ref_local", "d_raw_ref_local", "P_ref_k", "h_med_k", "h_mad_k")
+                if f"ood_{k_o}" in data
+            }
+        else:
+            m._ood_ref_state_ = None
+        m._query_response_ = None
+        m.fitted_ = True
+        return m
+
+
+def embed(data: Any, batch: Any | None = None, sample_key: Any | None = None, layer: str | None = None, device: str | torch.device = "auto", seed: int = 0) -> np.ndarray:
+    """Embedding of raw counts, float32 [cells, components]: ``Meniscus(device, seed).fit_embed(...)``."""
+    return Meniscus(device=device, seed=seed).fit_embed(data, batch=batch, sample_key=sample_key, layer=layer)

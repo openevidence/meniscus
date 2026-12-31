@@ -3,9 +3,10 @@ from __future__ import annotations
 import math
 import torch
 from ._matrix import RowBlockMatrix
+import scipy.sparse as sp
 from ._spectral import (
     _build_int32_csr_forward, _build_int32_csr_pair, _converged_power_svd,
-    _csr_mm, _operator_fits,
+    _cpu_spmm, _csr_mm, _operator_fits,
 )
 
 
@@ -62,15 +63,10 @@ def _dm_law_pure(
             hw_row = hw_s[s_i]                         # (K_u,)
             for g0 in range(0, G, g_chunk):
                 g1 = min(g0 + g_chunk, G)
-                M = m[g0:g1, None]
-                V = v[g0:g1, None]
-                vb = V * b_row[None, :]
-                l = _logratio(vb)
-                t = M * (b_row[None, :] * l)
-                i0 = (l * _decay(t)) @ hw_row
-                i1 = (torch.exp(-t) / (1.0 + vb)) @ hw_row
-                gain[s_i, g0:g1] = 1.0 / i1.clamp(min=1e-30)
-                bias[s_i, g0:g1] = i0 / i1.clamp(min=1e-30)
+                p_on = m[g0:g1, None] + v[g0:g1, None]
+                i0 = _decay(p_on * b_row[None, :]) @ hw_row
+                gain[s_i, g0:g1] = 1.0 / i0.clamp(min=1e-30)
+                bias[s_i, g0:g1] = 1.0
         return gain, bias
     n_tot = S * G
     chunk = max(1, (1 << 22) // K_u)
@@ -133,7 +129,7 @@ def _dm_schedule(d: torch.Tensor, m: torch.Tensor, v: torch.Tensor, R: float, mo
         W_cheb = C[:, :G].T.contiguous()             # (G, n_nodes)
         B_cheb = (C[:, G:] * m[None, :]).contiguous()  # (n_nodes, G)
     return {
-        "mode": mode, "R": float(R), "m": m, "v": v, "A": A, "lo": lo, "hi": hi,
+        "mode": mode, "law": "two_state", "R": float(R), "m": m, "v": v, "A": A, "lo": lo, "hi": hi,
         "W_cheb": W_cheb, "B_cheb": B_cheb, "n_nodes": int(W_cheb.shape[1]),
     }
 
@@ -146,8 +142,11 @@ def _eval_cheb_H(d: torch.Tensor, lo: float, hi: float, n_nodes: int) -> torch.T
     return torch.cos(torch.acos(p)[:, None] * J[None, :])
 
 
-def _shared_frullani_response(m, v, R, U, W):
+def _shared_frullani_response(m, v, R, U, W, two_state=True):
     """Factor the common-exposure quadrature into a small dense product.
+
+    ``two_state=False``: the gamma-Poisson law, by which models before
+    0.23 were fitted. It has a second response of every gene, its bias.
 
     b=R u h, h=(1-exp(-R u/d))/(R u/d), is independent of g. Both
     remaining gene responses are in (0,1], at least exp(-M R u) with
@@ -160,19 +159,20 @@ def _shared_frullani_response(m, v, R, U, W):
     interval = torch.log1p(M * limit)
     eps = torch.finfo(m.dtype).eps
     floor = (W * torch.exp((-M * R) * U)).sum() / W.sum()
-    G = m.numel()
+    G = m.numel() if two_state else 2 * m.numel()
 
     def response(t):
         b = torch.expm1(t[:, None]) / M
-        vb = v * b
-        ell = _logratio(vb)
+        if two_state:
+            return _decay((m + v) * b)
+        ell = _logratio(v * b)
         z = m * b * ell
-        return torch.cat((ell * _decay(z), torch.exp(-z) / (1. + vb)), dim=1)
+        return torch.cat((ell * _decay(z), torch.exp(-z) / (1. + v * b)), dim=1)
 
     if float(interval.item()) == 0.:
         # Constant integrand, including a zero rate for every gene.
         return (torch.ones((), device=m.device, dtype=m.dtype),
-                torch.ones((), device=m.device, dtype=m.dtype), m.new_ones((1, 2 * G)))
+                torch.ones((), device=m.device, dtype=m.dtype), m.new_ones((1, G)))
     n = 1
     values = response(torch.stack((interval, interval.new_zeros(()))))
     while True:
@@ -191,14 +191,14 @@ def _shared_frullani_response(m, v, R, U, W):
         if bool(((old - fresh).abs().amax(dim=0) <= allowed).all().item()):
             return M, interval, coefficients
         del old, coefficients
-        more = values.new_empty((2 * n + 1, 2 * G))
+        more = values.new_empty((2 * n + 1, G))
         more[::2], more[1::2] = values, fresh
         values = more
         del more, fresh
         n *= 2
 
 
-def _shared_frullani(d, R, U, W, response):
+def _shared_frullani(d, R, U, W, response, two_state=True):
     M, interval, coefficients = response
     k = coefficients.shape[0]
     j = torch.arange(k, device=d.device, dtype=d.dtype)
@@ -221,9 +221,13 @@ def _shared_frullani(d, R, U, W, response):
                 pair = torch.cat((pair, products[:, -1:]), dim=1)
             products = pair
         kernel[start:stop] = products[:, 0]
-    i0, i1 = (kernel @ coefficients).chunk(2, dim=1)
-    gain = i1.clamp_min(1.e-30).reciprocal()
-    return gain, i0 * gain
+    i0 = kernel @ coefficients
+    if not two_state:
+        i0, i1 = i0.chunk(2, dim=1)
+        gain = i1.clamp_min(1.e-30).reciprocal()
+        return gain, i0 * gain
+    gain = i0.clamp_min(1.e-30).reciprocal()
+    return gain, torch.ones_like(gain)
 
 
 def _all_depth_basis(plan: dict) -> tuple:
@@ -239,7 +243,8 @@ def _all_depth_basis(plan: dict) -> tuple:
     U, H_w = _dm_quad_rule(m, v, R, min(math.exp(plan["lo"]), 1.0))
     # Factor the quadrature wherever the exposure is common to every gene.
     common = bool(((a0 == 0.) & (a1 == 1.) & (a2 == R)).all().item())
-    shared = _shared_frullani_response(m, v, R, U, H_w) if common else None
+    two_state = plan["law"] == "two_state"
+    shared = _shared_frullani_response(m, v, R, U, H_w, two_state) if common else None
     # A0 + d A1 has offset A0/A1. Keep every finite pole away
     # from the infinite-depth endpoint, including weak dispersions.
     offset = torch.where(a1 > 0., a0 / a1, 0.)
@@ -264,7 +269,7 @@ def _all_depth_basis(plan: dict) -> tuple:
         if shared is None:
             gn, bn = _dm_law_pure(d, m, v, A, U, H_w)
         else:
-            gn, bn = _shared_frullani(d, R, U, H_w, shared)
+            gn, bn = _shared_frullani(d, R, U, H_w, shared, two_state)
         a = a2[None, :] / (a0[None, :] + d[:, None] * a1[None, :]).clamp(min=1e-30)
         y = torch.cat((gn / (1.0 + a), bn), dim=1)
         del gn, bn, a
@@ -451,29 +456,44 @@ def directmark_rate_svd(
 
     # M = (U - 1 mu.T - H_c B) diag(w). The sparse term U is independent
     # of w; its transposed layout is needed for both the Gram term and SVD.
-    cache = [] if _operator_fits(mat) else None
-    # Where the two sparse layouts would exceed a column sort's workspace,
-    # the CPU can still retain just the ordered marks. Shard boundaries and
-    # coordinates come from the same immutable, in-memory matrix on every pass.
+    cpu_csr_cache = [] if (device.type == "cpu" and 0 <= mat.total_nnz < 1 << 30) else None
+    cache = [] if (cpu_csr_cache is None and _operator_fits(mat)) else None
     replay = {}
-    room = 48 * mat.max_block_nnz if device.type == "cpu" and mat.total_nnz >= 0 else 0
-    for r0, r1, fwd, rev in _marked_blocks(mat, phi_cell, d_eff, H, plan, transpose=True):
-        if cache is not None:
-            cache.append((r0, r1, fwd, rev))
-        elif room and fwd is not None and fwd.values().nbytes <= room:
-            replay[r0] = fwd.values().detach()
-            room -= replay[r0].nbytes
-        if fwd is not None:
-            # The transposed operator already groups marks by gene.
-            if rev.is_cuda:
-                cs, ptr, uv = None, rev.crow_indices(), rev.values()
+    room = mat.scratch if (cpu_csr_cache is None and device.type == "cpu" and mat.total_nnz >= 0) else 0
+    if cpu_csr_cache is not None:
+        for r0, r1, fwd, _ in _marked_blocks(mat, phi_cell, d_eff, H, plan, transpose=False):
+            if fwd is not None:
+                cs = fwd.col_indices().long()
+                uv = fwd.values()
+                _add_moment(sum_u, uv, cs, None)
+                _add_moment(sum_u2, uv * uv, cs, None)
+                sp_f = sp.csr_matrix(
+                    (uv.numpy(), fwd.col_indices().numpy(), fwd.crow_indices().numpy()),
+                    shape=(r1 - r0, G), copy=False,
+                )
+                cross += _cpu_spmm(sp_f, H_c[r0:r1], True)
+                cpu_csr_cache.append((r0, r1, sp_f))
+                del cs, uv
             else:
-                cs, ptr, uv = fwd.col_indices().long(), None, fwd.values()
-            _add_moment(sum_u, uv, cs, ptr)
-            _add_moment(sum_u2, uv * uv, cs, ptr)
-            cross += _csr_mm(rev, H_c[r0:r1])
-            del cs, uv, ptr
-        del fwd, rev
+                cpu_csr_cache.append((r0, r1, None))
+            del fwd
+    else:
+        for r0, r1, fwd, rev in _marked_blocks(mat, phi_cell, d_eff, H, plan, transpose=True):
+            if cache is not None:
+                cache.append((r0, r1, fwd, rev))
+            elif room and fwd is not None and fwd.values().nbytes <= room:
+                replay[r0] = fwd.values().detach()
+                room -= replay[r0].nbytes
+            if fwd is not None:
+                if rev.is_cuda:
+                    cs, ptr, uv = None, rev.crow_indices(), rev.values()
+                else:
+                    cs, ptr, uv = fwd.col_indices().long(), None, fwd.values()
+                _add_moment(sum_u, uv, cs, ptr)
+                _add_moment(sum_u2, uv * uv, cs, ptr)
+                cross += _csr_mm(rev, H_c[r0:r1])
+                del cs, uv, ptr
+            del fwd, rev
 
     inv_N = 1.0 / float(N)
     mu = sum_u * inv_N
@@ -494,19 +514,35 @@ def directmark_rate_svd(
             return cache
         return _marked_blocks(mat, phi_cell, d_eff, H, plan, transpose=transpose, replay=replay)
 
-    def mv(V_in: torch.Tensor) -> torch.Tensor:
+    sw_row = torch.sqrt(d_eff / (d_eff + float(L_ref)).clamp(min=1e-12))
+    sw_row = sw_row / torch.sqrt((sw_row * sw_row).mean().clamp(min=1e-12))
+
+    def mv_raw(V_in: torch.Tensor) -> torch.Tensor:
         Vd = V_in.double()
         WV = w_e[:, None] * Vd
         out = -((mu_w @ Vd)[None, :] + H_c @ (B_w @ Vd))
+        if cpu_csr_cache is not None:
+            for r0, r1, sp_f in cpu_csr_cache:
+                if sp_f is not None:
+                    out[r0:r1] += _cpu_spmm(sp_f, WV, False)
+            return out
         for r0, r1, fwd, rev in blocks(False):
             if fwd is not None:
                 out[r0:r1] += _csr_mm(fwd, WV)
             del fwd, rev
-        return out.float()
+        return out
+
+    def mv(V_in: torch.Tensor) -> torch.Tensor:
+        return (mv_raw(V_in) * sw_row[:, None]).float()
 
     def mvt(U_in: torch.Tensor) -> torch.Tensor:
-        Ud = U_in.double()
+        Ud = U_in.double() * sw_row[:, None]
         out = -(mu_w[:, None] * Ud.sum(dim=0, keepdim=True)) - B_w.T @ (H_c.T @ Ud)
+        if cpu_csr_cache is not None:
+            for r0, r1, sp_f in cpu_csr_cache:
+                if sp_f is not None:
+                    out += w_e[:, None] * _cpu_spmm(sp_f, Ud[r0:r1], True)
+            return out.float()
         for r0, r1, fwd, rev in blocks(True):
             if rev is not None:
                 out += w_e[:, None] * _csr_mm(rev, Ud[r0:r1])
@@ -521,10 +557,10 @@ def directmark_rate_svd(
     )
     K_out = min(K_use, int(S_e.shape[0]))
     V_k = V_e[:, :K_out].float()
-    Z_k = mv(V_k)
+    Z_k = mv_raw(V_k).float()
     S_k = torch.linalg.norm(Z_k.double(), dim=0).clamp(min=1e-12).float()
     U_k = Z_k / S_k[None, :]
-    del cache, replay
+    del cache, replay, cpu_csr_cache
     plan["H_mean"] = H_mean
     plan["mu_w"] = mu_w
     plan["w_e"] = w_e

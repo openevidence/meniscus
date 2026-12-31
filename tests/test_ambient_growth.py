@@ -9,6 +9,7 @@ from meniscus import Meniscus
 from meniscus._matrix import RowBlockMatrix
 
 CPU = torch.device("cpu")
+EVENLY = torch.full((400,), 1e6)                # genes that differ from droplet to droplet by counting alone
 
 
 def _types(rng, types=3, genes=400, own=60):
@@ -34,23 +35,37 @@ def _purity(state, c):
 def test_shallow_droplets_leave_the_state_that_holds_all_types():
     X, c, state = _shallow_together()
     assert _purity(state, c) < 0.85
-    found = amb.sorted_droplets(RowBlockMatrix(X, device=CPU), torch.ones(len(c)), torch.as_tensor(state)).numpy()
+    found = amb.sorted_droplets(RowBlockMatrix(X, device=CPU), torch.ones(len(c)), torch.as_tensor(state), EVENLY).numpy()
     assert _purity(found, c) > 0.97
 
 
 def test_sorting_does_not_depend_on_the_order_of_droplets():
     X, c, state = _shallow_together(1)
     order = np.random.default_rng(2).permutation(len(c))
-    one = amb.sorted_droplets(RowBlockMatrix(X, device=CPU), torch.ones(len(c)), torch.as_tensor(state)).numpy()
-    two = amb.sorted_droplets(RowBlockMatrix(X[order], device=CPU), torch.ones(len(c)), torch.as_tensor(state[order])).numpy()
+    one = amb.sorted_droplets(RowBlockMatrix(X, device=CPU), torch.ones(len(c)), torch.as_tensor(state), EVENLY).numpy()
+    two = amb.sorted_droplets(RowBlockMatrix(X[order], device=CPU), torch.ones(len(c)), torch.as_tensor(state[order]), EVENLY).numpy()
     np.testing.assert_array_equal(one[order], two)
 
 
 def test_a_state_of_empty_rows_takes_no_droplets():
     X, c, state = _shallow_together(3)
     X, state = sp.vstack([sp.csr_matrix((5, X.shape[1]), dtype=np.float32), X], format="csr"), np.r_[np.full(5, 4), state]
-    found = amb.sorted_droplets(RowBlockMatrix(X, device=CPU), torch.ones(len(state)), torch.as_tensor(state)).numpy()
+    found = amb.sorted_droplets(RowBlockMatrix(X, device=CPU), torch.ones(len(state)), torch.as_tensor(state), EVENLY).numpy()
     assert _purity(found[5:], c) > 0.97
+
+
+def test_one_kind_of_cell_is_not_cut_by_its_soup():
+    """Shallow droplets hold a larger share of soup.  If droplets were put together by that, none of them could tell that soup does not follow the depth."""
+    rng, n = np.random.default_rng(91), 800
+    own = np.r_[np.full(200, 1 / 200), np.zeros(200)]
+    soup, depth = 0.5 * own + 0.5 * own[::-1], 1000.0 * rng.lognormal(0.0, 0.35, n)
+    X = sp.csr_matrix(rng.poisson(depth[:, None] * own + 150.0 * soup).astype(np.float32))
+    share = np.asarray(X[:, 200:].sum(1) / X.sum(1)).ravel()
+    state = np.searchsorted(np.quantile(share, [0.2, 0.4, 0.6, 0.8]), share)
+    between = lambda state: 1 - sum(np.log(depth[state == s]).var() * (state == s).mean() for s in np.unique(state)) / np.log(depth).var()
+    assert between(state) > 0.2
+    found = amb.sorted_droplets(RowBlockMatrix(X, device=CPU), torch.ones(n), torch.as_tensor(state), EVENLY, amb.empties_from_profile(soup, 1)).numpy()
+    assert between(found) < 0.05
 
 
 def test_nothing_is_removed_from_cells_without_types_and_without_soup():
@@ -75,17 +90,18 @@ def test_molecules_spilled_together_count_once_in_the_soup():
     shares = []
     for X in (even, spilled):
         m = RowBlockMatrix(sp.csr_matrix(X), device=CPU)
-        count, squares = amb.summarise_empties(lambda: ((r.long(), g.long(), x) for _, _, r, g, x in m.iter_blocks()), genes, CPU)
+        count, squares, deep = amb.summarise_empties(lambda: ((r.long(), g.long(), x) for _, _, r, g, x in m.iter_blocks()), genes, CPU)
         np.testing.assert_allclose(count, X.sum(0))
         np.testing.assert_allclose(squares, (X ** 2).sum(0))
+        np.testing.assert_allclose(deep, X.sum(0) * np.log(np.median(X.sum(1))))          # half of all molecules lie in deeper droplets
         bulk = torch.as_tensor(even.sum(0) / even.sum(), dtype=torch.float64)
         shares.append(float(amb._soup_profile(torch.as_tensor(count), torch.as_tensor(squares), bulk)[0]))
     raw = spilled[:, 0].sum() / spilled.sum()
     assert shares[1] < shares[0] + 0.3 * (raw - shares[0])
 
 
-def _with_broken_cells(soup, seed=5, n=1500, genes=1200, types=10, markers=30, rare=0.06, uneven=0.8):
-    """Droplets of ten types, all of about the same depth, beside soup that is nearly all of two genes, each of which one rare type makes: red cells and plasma cells broke.  The amount of soup differs a lot from droplet to droplet."""
+def _with_broken_cells(soup, seed=5, n=1500, genes=1200, types=10, markers=30, rare=0.06, uneven=0.25):
+    """Droplets of ten types, all of about the same depth, beside soup that is nearly all of two genes, each of which one rare type makes: red cells and plasma cells broke.  The amount of soup differs from droplet to droplet by a quarter."""
     rng = np.random.default_rng(seed)
     P, shared = np.zeros((types, genes)), 2 + markers * types
     P[:, shared:] = rng.gamma(2.0, 1.0, genes - shared)                        # genes of all types
@@ -127,17 +143,6 @@ def test_three_shallow_droplets():
     assert np.isfinite(out["ambient_fraction"]).all()
 
 
-def test_the_equations_for_how_types_grow_can_always_be_solved():
-    """What genes say about the growth of the types that make them, their own deviations fitted along, is never negative definite, so that with any prior there is a solution."""
-    gen = torch.Generator().manual_seed(0)
-    for scale in (1e-3, 1.0, 1e4):
-        bend = scale * torch.rand((2, 6, 40, 9), generator=gen)                 # two explanations, six types, forty genes, nine levels
-        pull, move = scale * torch.randn(bend.shape, generator=gen), torch.randn((2, 1, 40, 9), generator=gen)
-        doubt = 1 / (bend.sum(1, keepdim=True) + 1e-6 * scale)                 # nothing else is known of a gene
-        matrix = amb._Levels.own_growth(pull, bend, torch.ones_like(bend), torch.rand(move.shape, generator=gen), move, doubt, torch.ones_like(bend))[0]
-        assert float(torch.linalg.eigvalsh((matrix + matrix.mT) / 2).min()) > -1e-4 * scale
-
-
 def test_a_type_without_droplets_shows_nothing():
     """Types that were joined leave numbers without droplets."""
     X = sp.csr_matrix(np.random.default_rng(6).poisson(3.0, (200, 30)).astype(np.float32))
@@ -147,34 +152,6 @@ def test_a_type_without_droplets_shows_nothing():
     types = amb._Types(blocks, type_of, type_of, torch.ones(200, dtype=torch.float64), depth, 3, torch.full((30,), 10.0, dtype=torch.float64))
     assert torch.isfinite(types.rate).all() and torch.isfinite(types.Y).all()
     assert (types.Y[1] == 0).all() and (types.Y[[0, 2]] > 0).all()
-
-
-def test_own_leaks_do_not_have_the_profile_of_one_rare_type():
-    """Without soup leaks have the profile of all cells or a plain mean over the types, also if the empty droplets look like one rare type."""
-    Y = torch.eye(3, dtype=torch.float64).repeat_interleave(10, 1) * torch.tensor([[1e6], [3e5], [1e4]], dtype=torch.float64)          # every type makes ten genes of its own
-    bulk, rare = Y.sum(0) / Y.sum(), Y[2] / Y[2].sum()
-    torch.testing.assert_close(amb._mean_profile(bulk, bulk, Y), bulk)
-    mean = amb._mean_profile(rare, bulk, Y)
-    torch.testing.assert_close(mean.sum(), torch.ones((), dtype=torch.float64))
-    assert 10 * float(bulk[20:].sum()) < float(mean[20:].sum()) < 0.34
-
-
-def test_soup_that_follows_capture_is_told_by_its_profile():
-    """Soup that is in proportion to what a droplet captures looks like own RNA but for its profile, which is that of the empty droplets: more of some types than there is of them."""
-    rng, genes = np.random.default_rng(3), 900
-    P = rng.gamma(0.5, 1.0, (5, genes)) * rng.lognormal(0.0, 1.0, genes)
-    for c in range(5):
-        P[c, [g for g in range(500) if g // 100 != c]] = 0.0                   # what other types make
-    P /= P.sum(1, keepdims=True)
-    soup = np.array([0.05, 0.05, 0.1, 0.2, 0.6]) @ P                                   # cells of the last types broke more often than others
-    c, size = np.repeat(np.arange(5), [600, 400, 300, 200, 60]), rng.lognormal(0.0, 0.5, 1560)
-    native, foreign = rng.poisson((6000.0 * size)[:, None] * P[c]), rng.poisson((400.0 * size)[:, None] * soup)
-    cells, empties = (ad.AnnData(sp.csr_matrix(x.astype(np.float32))) for x in (native + foreign, rng.poisson(60.0 * soup, (4000, genes))))
-    cells.var_names = empties.var_names = [f"g{i}" for i in range(genes)]
-    out = Meniscus(device="cpu", seed=0).fit_transform(cells, empty_adata=empties, copy=True)
-    clean = out.layers["meniscus_clean"].toarray()
-    assert 0.6 < (native + foreign - clean).sum() / foreign.sum() < 1.3
-    assert np.minimum(clean, native).sum() > 0.95 * native.sum()
 
 
 def test_zeros_and_ones_are_no_soup():
@@ -190,15 +167,6 @@ def test_zeros_and_ones_are_no_soup():
     assert given(X) > 0 > max(given(X > 0), given(np.minimum(X, 2)), given(np.log1p(X)))
     ones = sp.csr_matrix((X > 0).astype(np.float32))
     assert Meniscus(device="cpu", seed=0).fit_transform(ones)["X_clean"].sum() > 0.999 * ones.sum()
-
-
-def test_evidence_counts_as_far_as_it_holds_when_genes_are_drawn_anew():
-    """The evidence for soup is the sum of what genes say.  If they agree it counts in full; if some say much for soup and others much against it, their sum proves nothing."""
-    agree, differ = torch.full((2000,), 0.01), torch.zeros(2000)
-    differ[:100], differ[100:180] = 1.0, -1.0                                  # a sum of 20 with an error of 13
-    assert amb._claim(20.0, agree) > 0.999
-    assert amb._claim(20.0, differ) == 0.0
-    assert amb._claim(-1.0, agree) == 0.0
 
 
 def test_groups_of_one_noisy_kind_are_one_type():
@@ -293,27 +261,254 @@ def test_a_burst_of_a_few_genes_is_no_soup():
     assert clean[:, 200:].sum() > 0.99 * X[:, 200:].sum() and clean.sum() > 0.99 * X.sum()
 
 
-def test_explanations_side_by_side_are_as_one_by_one():
-    """A graphics card fits several explanations at once: they do not see each other."""
-    pairs, claims = [], amb._Search.claims
+def _tissue(soup, swapped=0.0, seed=0, types=5, n=1500, genes=2000, depth=3000.0):
+    """Droplets of five types, each of which makes half of all genes, beside soup, whose profile is about that of all cells, and molecules swapped in from other droplets."""
+    rng = np.random.default_rng(seed)
+    P = rng.lognormal(0.0, 1.5, genes) * np.exp(rng.normal(0.0, 0.3, (types, genes))) * (rng.random((types, genes)) < 0.5)
+    P /= P.sum(1, keepdims=True)
+    c, profile = rng.integers(0, types, n), P.mean(0) * rng.lognormal(0.0, 0.4, genes)
+    own = rng.poisson((rng.lognormal(np.log(depth), 0.5, n))[:, None] * P[c] * rng.gamma(20.0, 1 / 20.0, (n, genes)))
+    X = own + rng.poisson((soup * rng.lognormal(0.0, 0.15, n))[:, None] * profile / profile.sum())
+    X = X + rng.poisson(swapped * X.sum(1, keepdims=True) * X.sum(0) / X.sum())
+    return own, X, P[c] == 0
 
-    def compare(self, best):
-        models, loads, abreast = [best | dict(kappa=kappa) for kappa in (0.0, 0.3, 0.9)], [best["total"]] * 3, self.abreast
-        for work in (lambda: self._fit(models, 3, loads), lambda: self._by_type(models, loads)):
-            both = []
-            for self.abreast in (1, 3):
-                both.append(work())
-            pairs.extend(zip(*both))
-        self.abreast = abreast
-        return claims(self, best)
 
-    native, foreign, _ = _with_types(4, 300.0, n=400, genes=300)
-    amb._Search.claims = compare
+def test_the_amount_of_soup_is_found():
+    """Without empty droplets, whatever the amount: 0.7 to 10 % of all molecules."""
+    for soup in (0.0, 20.0, 100.0, 300.0):
+        own, X, not_made = _tissue(soup)
+        clean = Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix(X.astype(np.float32)))["X_clean"].toarray()
+        assert abs((X - clean).sum() - (X - own).sum()) <= 0.2 * (X - own).sum()
+        assert clean[not_made].sum() <= 0.1 * X[not_made].sum()
+        assert own.sum() - np.minimum(clean, own).sum() <= 0.6 * (X - own).sum()          # which of its molecules are foreign no count can say: a part of every droplet's removal is off by chance
+
+
+def test_swapped_molecules_are_removed_beside_soup():
+    """Molecules that were swapped in from other droplets are in proportion to depth, as own RNA is; that they are the same share of all genes tells them."""
+    own, X, not_made = _tissue(50.0, swapped=0.02)
+    clean = Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix(X.astype(np.float32)))["X_clean"].toarray()
+    assert clean[not_made].sum() < 0.2 * X[not_made].sum()
+    assert np.minimum(clean, own).sum() > 0.98 * own.sum()
+
+
+def _grounds(X, look, **given):
+    """Calls ``look`` with every ground on which explanations are weighed for these counts, and the best explanation with soup."""
+    witnesses, seen = amb._Ground.witnesses, []
+
+    def looking(self, blocks, soup, rival):
+        seen.append(look(self, soup))
+        return witnesses(self, blocks, soup, rival)
+
+    amb._Ground.witnesses = looking
     try:
-        Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix((native + foreign).astype(np.float32)))
+        Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix(X.astype(np.float32)), **given)
     finally:
-        amb._Search.claims = claims
-    assert len(pairs) == 6
-    for one, other in pairs:
-        assert one["foreign"] == other["foreign"] and abs(one["score"] - other["score"]) < 1e-5 * abs(one["score"])
-        torch.testing.assert_close(one["state"].silent, other["state"].silent, atol=2e-3, rtol=0)
+        amb._Ground.witnesses = witnesses
+    assert seen
+    return seen
+
+
+def test_growth_does_not_hang_on_where_its_search_started():
+    """How types and genes follow depth is solved for together.  One after the other they would creep, and stop where they started."""
+    def again(self, soup):
+        growth = self.growth(soup["load"])
+        self.grown.clear()
+        self.starts.clear()                                                    # as if it had not been asked before how genes grow without soup
+        return growth, self.growth(soup["load"])
+
+    for one, other in _grounds(_tissue(100.0)[1], again):
+        torch.testing.assert_close(one.pace, other.pace, atol=5e-3, rtol=0)
+        torch.testing.assert_close(one.stray, other.stray, atol=0, rtol=0.05)
+
+
+def _straying(seed=12, types=4, n=1600, genes=2000):
+    """Droplets of four types whose genes follow depth in ways of their own: each in all types alike, and besides in every type."""
+    rng = np.random.default_rng(seed)
+    P = rng.lognormal(0.0, 1.5, genes) * np.exp(rng.normal(0.0, 0.2, (types, genes))) * (rng.random((types, genes)) < 0.7)
+    grows = 1 + 0.1 * rng.standard_t(4, genes) + 0.05 * rng.standard_t(4, (types, genes))
+    c, depth = np.arange(n) % types, rng.lognormal(0.0, 0.5, n)
+    P = (P / P.sum(1, keepdims=True))[c] * depth[:, None] ** grows[c]
+    return rng.poisson(4000.0 * depth[:, None] * P / P.sum(1, keepdims=True))
+
+
+def test_how_far_genes_stray_is_told_from_how_badly_they_are_measured():
+    """Most exponents are measured too badly to see how far genes stray; their errors must not pass for a sign that genes hardly do."""
+    for growth in _grounds(_straying(), lambda self, soup: self.growth(0.0)):
+        assert ((growth.stray > 0.03) & (growth.stray < 0.08)).all()
+        assert 0.03 < growth.alike[growth.alike != 0].std() < 0.15             # those that are measured badly are thought to stray less
+
+
+def test_the_likelier_of_two_ways_in_which_genes_stray_is_taken():
+    """Genes may stray each for itself in every type, or in all types alike.  Wherever the search starts, the likelihood of all counts decides."""
+    both = lambda self, soup: [self.fit(False, soup | dict(growth=soup["growth"]._replace(way=way)))["score"] for way in (0, 1)]
+    for one, other in _grounds(_straying(), both):
+        assert abs(one - other) < 1.0
+
+
+def test_one_droplet_under_the_wrong_type_does_not_decide():
+    """Whether there is soup all droplets say together: one that is filed under the wrong type may stand out by more than all others."""
+    witnesses, seen = amb._Ground.witnesses, []
+
+    def looking(self, blocks, soup, rival):
+        types = self.types.type_of
+        a, b = int(torch.nonzero(types == 0)[0]), int(torch.nonzero(types == 1)[0])
+
+        def exchanged():
+            for row, gene, x in blocks():
+                yield torch.where(row == a, b, torch.where(row == b, a, row)), gene, x
+
+        seen.append((witnesses(self, blocks, soup, rival), witnesses(self, exchanged, soup, rival)))
+        return witnesses(self, blocks, soup, rival)
+
+    amb._Ground.witnesses = looking
+    try:
+        Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix(_tissue(100.0)[1].astype(np.float32)))
+    finally:
+        amb._Ground.witnesses = witnesses
+    for (error, _), (with_two, _) in seen:
+        assert with_two < 1.1 * error
+
+
+def test_how_many_genes_are_handled_at_once_changes_nothing():
+    X, few, clean = sp.csr_matrix(_tissue(100.0, n=600, genes=800)[1].astype(np.float32)), amb.FEW_GENES, []
+    try:
+        for amb.FEW_GENES in (few, (37, 37)):
+            clean.append(Meniscus(device="cpu", seed=0).fit_transform(X)["X_clean"])
+    finally:
+        amb.FEW_GENES = few
+    assert clean[0].sum() < 0.99 * X.sum()
+    assert abs(clean[0] - clean[1]).max() < 1e-2
+
+
+def test_noisy_genes_do_not_make_the_size_of_a_droplet():
+    """One gene is half of all RNA and differs threefold from droplet to droplet.  The depth follows it, and all others would seem to lag behind the depth, as soup does; the size is what all genes say."""
+    rng, n, genes = np.random.default_rng(8), 1000, 300
+    p, theta = np.r_[1.0, rng.gamma(1.0, 1.0, genes - 1)], np.r_[0.8, np.full(genes - 1, 50.0)]
+    p[1:] /= p[1:].sum()
+    true = 2000.0 * rng.lognormal(0.0, 0.3, n)
+    X = rng.poisson(true[:, None] * p * rng.gamma(theta, 1 / theta, (n, genes))).astype(np.float64)
+    row, gene = np.nonzero(X)
+    blocks = lambda: iter([(torch.as_tensor(row), torch.as_tensor(gene), torch.as_tensor(X[row, gene]))])
+    size = amb._sizes(blocks, torch.zeros(n, dtype=torch.long), torch.as_tensor(X.sum(0))[None], torch.ones(n, dtype=torch.float64), torch.as_tensor(X.sum(1)), torch.as_tensor(theta)).numpy()
+    slope = lambda depth: np.polyfit(np.log(depth), np.log(X[:, 1:].sum(1)), 1)[0]          # how all the other genes together follow it
+    assert slope(X.sum(1)) < 0.6 and abs(slope(size) - 1) < 0.05
+
+
+def test_exponents_scatter_as_far_as_their_errors_say():
+    """Droplets that are all as deep say next to nothing about how genes follow depth.  Exponents that scatter by chance must not seem better known than they are: they would pass for genes with ways of their own."""
+    rng, n, genes = np.random.default_rng(5), 300, 4000
+    P = rng.lognormal(0.0, 1.8, genes)
+    X = rng.poisson((400.0 * rng.lognormal(0.0, 0.05, n))[:, None] * P / P.sum()).astype(np.float64)
+    row, gene = np.nonzero(X)
+    blocks = lambda: [(torch.as_tensor(row), torch.as_tensor(gene), torch.as_tensor(X[row, gene]))]
+    one = torch.zeros(n, dtype=torch.long)
+    types = amb._Types(blocks, one, one, torch.ones(n, dtype=torch.float64), torch.as_tensor(X.sum(1)), 1, torch.full((genes,), 1e6, dtype=torch.float64))
+    exponent, variance = (v[0] for v in types.measured([0], torch.arange(genes)))
+    error = torch.sqrt(variance)
+    for low, high in ((0.5, 1.0), (1.0, 1.5), (1.5, 2.5)):
+        off = ((exponent - 1) / error)[(error > low) & (error <= high)]
+        assert len(off) > 30 and 0.75 < float(off.std()) < 1.25
+
+
+def test_a_type_that_one_gene_splits_is_one_type():
+    """Cells that make more or less of one dominant gene hold about as many molecules of every other, however deep they are.  Were they types of their own, that would look like soup."""
+    rng, types, n, genes = np.random.default_rng(1), 4, 1600, 1500
+    P = rng.lognormal(0.0, 1.5, genes) * np.exp(rng.normal(0.0, 0.3, (types, genes))) * np.where(rng.random((types, genes)) < 0.5, 1.0, 0.05)
+    P /= P.sum(1, keepdims=True)
+    c = np.arange(n) % types
+    P = P[c]
+    P[np.arange(n), c] = 0.6 * np.exp(rng.choice([-2.0, 0.0, 1.0], n))         # little, much, or most of what the cell holds
+    X = rng.poisson((2000.0 * rng.lognormal(0.0, 0.3, n))[:, None] * P)
+    for main in _grounds(X, lambda self, soup: len(self.main)):
+        assert main == types
+    assert Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix(X.astype(np.float32)))["X_clean"].sum() >= 0.9999 * X.sum()
+
+
+def test_soup_of_a_type_that_broke_more_than_others():
+    """Without empty droplets the counts tell which cells the soup is made of: here four molecules of five come from a rare type of small cells."""
+    rng, types, n, genes = np.random.default_rng(1), 5, 1000, 1500
+    P = rng.lognormal(0.0, 1.5, genes) * np.exp(rng.normal(0.0, 0.7, (types, genes))) * (rng.random((types, genes)) < 0.9)
+    P /= P.sum(1, keepdims=True)
+    c = rng.choice(types, n, p=[0.23, 0.23, 0.23, 0.23, 0.08])
+    own = rng.poisson((rng.lognormal(np.log(np.where(c == 4, 1000.0, 3000.0)), 0.5))[:, None] * P[c])
+    foreign = rng.poisson((100.0 * rng.lognormal(0.0, 0.15, n))[:, None] * (0.8 * P[4] + 0.2 * P[:4].mean(0)))
+    X = own + foreign
+    gone = (X - Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix(X.astype(np.float32)))["X_clean"].toarray()).sum(0)
+    assert abs(gone.sum() / foreign.sum() - 1) < 0.15
+    assert np.minimum(gone, foreign.sum(0)).sum() > 0.87 * foreign.sum()       # gene by gene
+
+
+def test_next_to_no_soup_costs_what_none_does():
+    """What it costs that genes follow depth in ways of their own is the same without soup and with next to none.  In two thousand genes the least inconsistency would pass for evidence that no count gives."""
+    rng, n, genes = np.random.default_rng(4), 600, 2000
+    P = rng.lognormal(0.0, 1.0, genes)
+    mean = rng.lognormal(np.log(2500.0), 0.5, n)[:, None] * P / P.sum()
+    X = rng.poisson(mean * rng.gamma(5.0, 0.2, mean.shape)).astype(np.float64)
+    row, gene = np.nonzero(X)
+    blocks = lambda: [(torch.as_tensor(row), torch.as_tensor(gene), torch.as_tensor(X[row, gene]))]
+    one, weight = torch.zeros(n, dtype=torch.long), torch.ones(n, dtype=torch.float64)
+    types = amb._Types(blocks, one, one, weight, torch.as_tensor(X.sum(1)), 1, torch.full((genes,), 5.0, dtype=torch.float64))
+    bulk = types.Y.sum(0) / types.Y.sum()
+    ground = amb._Ground(types, [0], bulk, bulk, None, 0.0, genes)
+    price = lambda growth: float(growth.costs.sum()) + growth.cost
+    for way in (0, 1):
+        assert abs(price(ground.growth(0.0, way)) - price(ground.growth(0.5, way))) < 1.0
+
+
+def test_soup_of_what_a_few_droplets_hold():
+    """A gene of which a few droplets hold nearly all is typical of no type.  Where cells broke it went into the soup all the same, and what others show of it is foreign."""
+    rng = np.random.default_rng(6)
+    own, _, _ = _tissue(0.0, seed=6)
+    own[:, 0] = 0
+    own[:6, 0] = 3000                                                          # six red cells, say
+    profile = own.sum(0) / own.sum()
+    foreign = rng.poisson((100.0 * rng.lognormal(0.0, 0.15, len(own)))[:, None] * profile)
+    clean = Meniscus(device="cpu", seed=0).fit_transform(sp.csr_matrix((own + foreign).astype(np.float32)))["X_clean"].toarray()
+    assert clean[6:, 0].sum() < 0.3 * foreign[6:, 0].sum()
+    assert clean[:6, 0].sum() > 0.99 * own[:6, 0].sum()
+
+
+def test_a_few_deep_doublets_do_not_decide_about_the_soup():
+    """Droplets that are likelier two cells than one may be deep enough to outweigh hundreds of cells: in the evidence for soup, and above all in how sure it is."""
+    rng, types, few, n, genes = np.random.default_rng(8), 3, 40, 400, 600
+    P = rng.lognormal(0.0, 1.5, genes) * np.exp(rng.normal(0.0, 0.3, (types, genes))) * (rng.random((types, genes)) < 0.5)
+    P /= P.sum(1, keepdims=True)
+    c = np.r_[np.zeros(few, int), 1 + np.arange(n - few) % (types - 1)]
+    X = rng.poisson(rng.lognormal(np.log(np.where(c == 0, 1000.0, 3000.0)), 0.5)[:, None] * P[c] + 60.0 * P.mean(0))
+    X = np.vstack([X, rng.poisson(6000.0 * (P[0] + P[1]), (4, genes))]).astype(np.float64)          # two cells each, filed under the first type, which is small and shallow
+    of, single, seen = torch.as_tensor(np.r_[c, np.zeros(4, int)]), torch.as_tensor(np.r_[np.full(n, 0.95), np.full(4, 0.1)]), []
+    for rows in (n, n + 4):
+        row, gene = (torch.as_tensor(v) for v in np.nonzero(X[:rows]))
+        blocks = lambda: [(row, gene, torch.as_tensor(X)[row, gene])]
+        fit = amb._fit_sample(blocks, of[:rows], of[:rows], single[:rows], torch.as_tensor(X[:rows].sum(1)), torch.full((genes,), 1e6, dtype=torch.float64), None)
+        seen += [(h["gain"], h["error_droplets"]) for h in fit["history"] if isinstance(h, dict) and "gain" in h]
+    (gain, error), (gain_too, error_too) = seen
+    assert abs(gain_too - gain) < 0.05 * gain and error_too < 1.2 * error
+
+
+def test_a_type_of_too_few_droplets_is_heard_through_no_other():
+    """A few deep droplets that look much like a type of shallow ones would bring much of its RNA.  Too few to be heard about the soup, they are not heard through it either; with others as few they may be enough."""
+    rng = np.random.default_rng(9)
+    p = rng.lognormal(0.0, 1.5, 2000)
+    count = torch.as_tensor(rng.poisson(np.array([[120_000.0], [40_000.0], [40_000.0]]) * p / p.sum()), dtype=torch.float64)          # one profile
+    kinds = lambda *many: amb._kinds(count[:len(many)], torch.tensor(many, dtype=torch.float64), torch.full((2000,), 10.0, dtype=torch.float64)).tolist()
+    assert kinds(110.0, 40.0) == [0, 0]
+    assert kinds(110.0, 4.0) == [0, 1]
+    assert kinds(110.0, 6.0, 6.0) == [0, 0, 0]
+
+
+def test_a_few_deep_droplets_of_another_kind_do_not_hide_the_soup():
+    """The evidence for soup may rest on one type of shallow droplets: a few deep ones that look like the average cell, and so like shallow droplets full of soup, leave it as it is."""
+    rng, types, few, n, genes = np.random.default_rng(10), 3, 60, 400, 600
+    P = rng.lognormal(0.0, 1.5, genes) * np.exp(rng.normal(0.0, 0.3, (types, genes))) * (rng.random((types, genes)) < 0.5)
+    P /= P.sum(1, keepdims=True)
+    c = np.r_[np.zeros(few, int), 1 + np.arange(n - few) % (types - 1)]
+    X = rng.poisson(rng.lognormal(np.log(np.where(c == 0, 1000.0, 3000.0)), 0.5)[:, None] * P[c] + 60.0 * P.mean(0))
+    X = np.vstack([X, rng.poisson(np.array([9000.0] * 2 + [1500.0] * 6)[:, None] * (0.8 * P[0] + 0.2 * P.mean(0)))]).astype(np.float64)
+    of, seen = torch.as_tensor(np.r_[c, np.full(8, types)]), []
+    for rows in (n, n + 8):
+        row, gene = (torch.as_tensor(v) for v in np.nonzero(X[:rows]))
+        blocks = lambda: [(row, gene, torch.as_tensor(X)[row, gene])]
+        fit = amb._fit_sample(blocks, of[:rows], of[:rows], torch.full((rows,), 0.95, dtype=torch.float64), torch.as_tensor(X[:rows].sum(1)), torch.full((genes,), 1e6, dtype=torch.float64), None)
+        seen += [h["gain"] for h in fit["history"] if isinstance(h, dict) and "gain" in h]
+    assert seen[1] > 0.9 * seen[0]

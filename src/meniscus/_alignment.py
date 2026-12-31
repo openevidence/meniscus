@@ -4,7 +4,16 @@ from __future__ import annotations
 import math
 import torch
 
-from ._matrix import safe_quantile, safe_multinomial
+from ._matrix import safe_quantile
+
+
+def micro_states(n: float, K: int, room: int) -> int:
+    """How many micro-states to start from, before those that are alike are merged.
+
+    As finely as ``n`` droplets resolve them (about 2 sqrt(n) in each), as long as there are no more than four for each of
+    the K + 1 groups that K components can tell apart, or ``room`` if that is more.
+    """
+    return max(2, min(int(round(math.sqrt(max(n, 1.0)) * 0.5)), max(room, 4 * (int(K) + 1))))
 
 
 def fast_kmeans_anchors(Z: torch.Tensor, M_target: int, seed: int = 0, n_tries: int = 1, n_lloyd: int = 20) -> torch.Tensor:
@@ -91,6 +100,47 @@ def _to_unit_sphere(Z: torch.Tensor, scale_1d: float | None = None) -> tuple[tor
     return (Zd / Zd.norm(dim=1, keepdim=True).clamp(min=1e-6)).float(), 1.0
 
 
+_HELD = 1 << 30                  # shares of droplets in anchors that are kept (4 GB); of more, only what they are made of
+
+
+class _Shares:
+    """Soft assignment of droplets to anchors [droplets, anchors]: after every ``step`` the mean of what it was and what the anchors now say.
+
+    If there are too many to be held they are computed again for every tile of droplets, from the anchors of the last 25
+    steps: what lies further back counts less than single precision resolves (2^-24).
+    """
+
+    def __init__(self, n: int, anchors: int, batch: torch.Tensor, sigma: float):
+        self.n, self.batch, self.sigma, self.past = n, batch, sigma, []
+        self.held = torch.empty((n, anchors), dtype=torch.float32, device=batch.device) if n * anchors <= _HELD else None
+
+    def _new(self, rows: slice, unit: torch.Tensor, anchors: torch.Tensor, favour: torch.Tensor | None) -> torch.Tensor:
+        near = -2.0 * (1.0 - (unit[rows] @ anchors.T)) / self.sigma
+        return torch.softmax(near if favour is None else near + favour[self.batch[rows]], dim=1)
+
+    def step(self, unit: torch.Tensor, anchors: torch.Tensor, favour: torch.Tensor | None = None) -> None:
+        """``unit``: droplets on the sphere, ``favour`` [batches, anchors]: for anchors that lack the droplet's batch (None: the first step)."""
+        if self.held is None:
+            self.past = [*self.past[-24:], (unit, anchors, favour)]
+            return
+        for rows, _ in self.tiles(0, self.n):
+            new = self._new(rows, unit, anchors, favour)
+            self.held[rows] = new if favour is None else 0.5 * self.held[rows] + 0.5 * new
+
+    def tiles(self, start: int, end: int, size: int = 65536):
+        """(droplets, their shares), ``size`` droplets at a time."""
+        for a in range(start, end, size):
+            rows = slice(a, min(a + size, end))
+            if self.held is not None:
+                yield rows, self.held[rows]
+                continue
+            shares = None
+            for made_of in self.past:
+                new = self._new(rows, *made_of)
+                shares = new if shares is None else shares.mul_(0.5).add_(new, alpha=0.5)
+            yield rows, shares
+
+
 def batch_unique_safe_align(
     Z_orig: torch.Tensor,
     batch_idx: torch.Tensor,
@@ -102,17 +152,16 @@ def batch_unique_safe_align(
 ):
     """GPU Block-Coordinate Z_orig Ridge-Intercept alignment with batch-entropy normalization.
 
-    Uses contiguous O(N) batch grouping (zero O(B * N) mask scans) and continuous adaptive
-    anchor capacity scaling smoothly above 40k cells up to 256 anchors for million-cell atlases.
+    Uses contiguous O(N) batch grouping (zero O(B * N) mask scans) and as many anchors as the number of cells
+    resolves: at least 30 cells for each, and above 40k cells about 2 sqrt(N), without a ceiling.
     """
     device = Z_orig.device
     N, K = Z_orig.shape
     if B <= 1 or N < 2:
         return (Z_orig, None) if return_state else Z_orig
 
-    # Continuous monotone anchor capacity: identical to min(100, N/30) for N <= 40k,
-    # scaling smoothly as 0.5*sqrt(N) up to 256 for 1M-10M whole-organism atlases.
-    cap_al = min(256, max(100, int(round(math.sqrt(N) * 0.5))))
+    # Continuous monotone anchor capacity: min(100, N/30) for N <= 40k, then 0.5*sqrt(N).
+    cap_al = max(100, int(round(math.sqrt(N) * 0.5)))
     M_al = max(1, min(cap_al, max(2, int(round(N / 30.0))), N))
     batch_counts = torch.bincount(batch_idx, minlength=B).float().clamp(min=1.0)
     n_harm = float(B) / float((1.0 / batch_counts.double()).sum().item())
@@ -145,10 +194,8 @@ def batch_unique_safe_align(
         d_new = (1.0 - (Z_unit.double() @ Z_unit[c_idx[j]].double())).clamp(min=0.0)
         min_d = torch.minimum(min_d, d_new)
     Y = Z_unit[c_idx].clone()
-    R = torch.empty((N, M_al), dtype=torch.float32, device=device)
-    for s0 in range(0, N, 65536):
-        e0 = min(N, s0 + 65536)
-        R[s0:e0] = torch.softmax(-2.0 * (1.0 - (Z_unit[s0:e0] @ Y.T)) / sigma, dim=1)
+    R = _Shares(N, M_al, b_idx_ord, sigma)
+    R.step(Z_unit, Y)
 
     for rd in range(n_rounds):
         Z_unit, _ = _to_unit_sphere(Z_cur, scale_1d)
@@ -156,18 +203,15 @@ def batch_unique_safe_align(
         for _ in range(4):
             Y_sum = torch.zeros((M_al, Z_unit.shape[1]), dtype=torch.float64, device=device)
             O_bm = torch.zeros((B, M_al), dtype=torch.float64, device=device)
-            for s0 in range(0, N, 65536):
-                e0 = min(N, s0 + 65536)
-                Rw_c = (R[s0:e0] * (w_ord[s0:e0] * bw_batch[b_idx_ord[s0:e0]])[:, None]).double()
-                Y_sum += Rw_c.T @ Z_unit[s0:e0].double()
-                O_bm.index_add_(0, b_idx_ord[s0:e0], Rw_c)
+            for rows, R_c in R.tiles(0, N):
+                Rw_c = (R_c * (w_ord[rows] * bw_batch[b_idx_ord[rows]])[:, None]).double()
+                Y_sum += Rw_c.T @ Z_unit[rows].double()
+                for b in range(int(b_idx_ord[rows.start]), int(b_idx_ord[rows.stop - 1]) + 1):          # droplets are in the order of their batches
+                    O_bm[b] += Rw_c[max(b_starts[b] - rows.start, 0):max(b_starts[b + 1] - rows.start, 0)].sum(dim=0)
             Y_blk = (Y_sum / Y_sum.norm(dim=1, keepdim=True).clamp(min=1e-6)).float()
             E_bm = O_bm.sum(dim=0, keepdim=True) / float(B)
             div_pen = (theta * torch.log(((E_bm + 1.0) / (O_bm + 1.0)).clamp(min=1e-4))).float()
-            for s0 in range(0, N, 65536):
-                e0 = min(N, s0 + 65536)
-                R_new = torch.softmax(-2.0 * (1.0 - (Z_unit[s0:e0] @ Y_blk.T)) / sigma + div_pen[b_idx_ord[s0:e0]], dim=1)
-                R[s0:e0] = 0.5 * R[s0:e0] + 0.5 * R_new
+            R.step(Z_unit, Y_blk, div_pen)
 
         O_bm = torch.zeros((B, M_al), dtype=torch.float32, device=device)
         Z_sum_bm = torch.zeros((B, M_al, K), dtype=torch.float32, device=device)
@@ -175,9 +219,10 @@ def batch_unique_safe_align(
             bs0, be0 = b_starts[b], b_starts[b + 1]
             if be0 <= bs0:
                 continue
-            Rw_b = R[bs0:be0] * (w_ord[bs0:be0] * bw_batch[b])[:, None]
-            O_bm[b] = Rw_b.sum(dim=0)
-            Z_sum_bm[b] = Rw_b.T @ Z_ord[bs0:be0]
+            for rows, R_c in R.tiles(bs0, be0):
+                Rw_b = R_c * (w_ord[rows] * bw_batch[b])[:, None]
+                O_bm[b] += Rw_b.sum(dim=0)
+                Z_sum_bm[b] += Rw_b.T @ Z_ord[rows]
 
         w_bm = O_bm / (O_bm + lam_b)
         bar_z = Z_sum_bm / O_bm.clamp(min=1e-6)[:, :, None]
@@ -189,7 +234,8 @@ def batch_unique_safe_align(
             bs0, be0 = b_starts[b], b_starts[b + 1]
             if be0 <= bs0:
                 continue
-            Z_next[bs0:be0] = Z_ord[bs0:be0] - (R[bs0:be0] @ beta_bm[b])
+            for rows, R_c in R.tiles(bs0, be0):
+                Z_next[rows] = Z_ord[rows] - (R_c @ beta_bm[b])
 
         if rd >= 2:
             rel_chg = float((Z_next - Z_cur).norm().item() / max(float(Z_cur.norm().item()), 1e-6))

@@ -12,12 +12,14 @@ Implements:
   3. Strictly-positive smooth spike-and-slab Empirical-Bayes Wiener gene weighting built
      from occupied-batch Bessel-corrected conditional NB Pearson residual variance and
      linear within-batch variance-fraction attenuation (v_win / v_tot).
-  4. Self-stopping block randomized SVD (expanding up to K_max = 128) with symmetric
+  4. Self-stopping block randomized SVD (dynamically expanding with zero fixed rank ceiling) with symmetric
      convergence-stopped power iterations and 3-draw exact Gamma-Poisson NB parallel null.
   5. Exact occupied-strata Bessel-corrected conditional Empirical-Bayes NB dispersion.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import functools
 import math
 
 import numpy as np
@@ -26,7 +28,47 @@ import warnings
 import scipy.sparse as sp
 import torch
 
-from ._matrix import RowBlockMatrix
+from ._matrix import RowBlockMatrix, release_memory, return_freed_pages
+
+
+def _cpu_spmm(M: sp.csr_matrix, B: torch.Tensor, transposed: bool = False) -> torch.Tensor:
+    """Zero-copy multi-threaded deterministic CPU CSR SpMM (1t == 8t == 60t bit-exact, 0 CSC transpose RAM)."""
+    n, g = M.shape
+    Bn = np.ascontiguousarray(B.detach().cpu().numpy(), dtype=np.float64)
+    is_1d = Bn.ndim == 1
+    if is_1d:
+        Bn = Bn[:, None]
+    q = Bn.shape[1]
+    if M.nnz == 0 or q == 0:
+        z = np.zeros((g if transposed else n, q), dtype=np.float64)
+        return torch.from_numpy(z[:, 0] if is_1d else z)
+    n_thr = max(1, int(torch.get_num_threads()))
+    workers = min(n_thr, (q if transposed else n), max(1, (int(M.nnz) * q) // (4_000_000 if transposed else 500_000)))
+    if workers < 2:
+        res = np.asarray((M.T @ Bn) if transposed else (M @ Bn), dtype=np.float64)
+        return torch.from_numpy(res[:, 0] if is_1d else res)
+    out = np.empty((g if transposed else n, q), dtype=np.float64)
+    if transposed:
+        cut = np.linspace(0, q, workers + 1, dtype=np.int64)
+        MT = M.T
+
+        def _part(a: int, b: int) -> None:
+            if b > a:
+                out[:, a:b] = MT @ np.ascontiguousarray(Bn[:, a:b])
+    else:
+        cut = np.searchsorted(M.indptr, np.linspace(0, M.nnz, workers + 1, dtype=np.int64))
+        cut[0] = 0
+        cut[-1] = n
+
+        def _part(a: int, b: int) -> None:
+            if b > a:
+                i0, i1 = int(M.indptr[a]), int(M.indptr[b])
+                sub = sp.csr_matrix((M.data[i0:i1], M.indices[i0:i1], M.indptr[a : b + 1] - i0), shape=(b - a, g), copy=False)
+                out[a:b] = sub @ Bn
+
+    with ThreadPoolExecutor(workers) as crew:                                  # of its own: threads that wait would be lost in a forked process, and all that is given to them
+        list(crew.map(_part, cut[:-1].tolist(), cut[1:].tolist()))
+    return torch.from_numpy(out[:, 0] if is_1d else out)
 
 
 def _csr_mm(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
@@ -752,64 +794,6 @@ def _asinh_pearson_stats_streamed(
     return dy_nz_single, cm_y, v_y_tot, v_y_win, v_p_cond, L_safe, L_ref, p_glob, nz_c, U_L, V_b, df_occ
 
 
-def _asinh_pearson_stats_coo(
-    row: torch.Tensor,
-    col: torch.Tensor,
-    val_eff: torch.Tensor,
-    N: int,
-    G: int,
-    theta_scalar: float,
-):
-    """Fast single-shard asinh-NB-Pearson stats for exact null draws (<= 15k cells)."""
-    device = val_eff.device
-    L = torch.zeros(N, dtype=torch.float64, device=device)
-    _chunked_scatter_add_1d(L, row, val_eff.double())
-    s_x = torch.zeros(G, dtype=torch.float64, device=device)
-    _chunked_scatter_add_1d(s_x, col, val_eff.double())
-    L_safe64 = L.clamp(min=1.0)
-    L_safe = L_safe64.float()
-    p_glob = (s_x / L_safe64.sum().clamp(min=1.0)).float()
-
-    th_use = max(float(theta_scalar), 1.0)
-    inv_th = 1.0 / th_use
-    b_g = p_glob * inv_th
-    alpha = math.sqrt(th_use) / _ASINH_SCALE
-
-    from ._ambient import _added
-    U_L, V_b = _eval_zero_offset_factors(L_safe, b_g, _ASINH_SCALE, alpha)
-    sum_y = -(V_b @ U_L.sum(dim=0))
-    sum_y2 = ((V_b @ (U_L.T @ U_L)) * V_b).sum(dim=1)
-    du_acc = torch.zeros_like(V_b)
-
-    nnz = row.numel()
-    dy_nz = torch.empty(nnz, dtype=torch.float32, device=device)
-    inv_s = 1.0 / _ASINH_SCALE
-    for s0 in range(0, nnz, 16_000_000):
-        e0 = min(nnz, s0 + 16_000_000)
-        rs = row[s0:e0].long()
-        cs = col[s0:e0].long()
-        ve = val_eff[s0:e0]
-        mu = L_safe[rs] * p_glob[cs]
-        inv_sig = torch.rsqrt((mu + (mu * mu) * inv_th).clamp(min=1e-18))
-        y_0 = _ASINH_SCALE * torch.asinh((-mu * inv_sig) * inv_s)
-        y_x = _ASINH_SCALE * torch.asinh(((ve - mu) * inv_sig) * inv_s)
-        dy = y_x - y_0
-        dy_nz[s0:e0] = dy
-        dyd = dy.double()
-        sum_y += _added((G,), cs, dyd, dim=0)
-        sum_y2 += _added((G,), cs, dyd * dyd, dim=0)
-        _nnz_c = cs.numel()
-        for _c0 in range(0, _nnz_c, 2_000_000):
-            _c1 = min(_nnz_c, _c0 + 2_000_000)
-            du_acc += _gram_rows(G, cs[_c0:_c1], rs[_c0:_c1], dyd[_c0:_c1], U_L)
-
-    sum_y2 = sum_y2 - 2.0 * (V_b * du_acc).sum(dim=1)
-    nf = float(max(N, 1))
-    cm_y = (sum_y / nf).float()
-    v_y = ((sum_y2 - (sum_y * sum_y) / nf) / nf).clamp(min=1e-6).float()
-    return dy_nz, cm_y, v_y, U_L, V_b
-
-
 def _trigamma_inverse(y: float) -> float:
     """Exact Newton solver for polygamma(1, x) = y on x > 0 (Smyth 2004)."""
     if y <= 0.0:
@@ -1191,12 +1175,15 @@ def _sample_exact_nb_null_edges(
     G: int,
     n_draws: int = 3,
     seed: int = 0,
+    hold: bool = False,
 ):
-    """Compute exact Gamma-Poisson NB parallel-analysis null edges (max over 3 draws)."""
+    """Compute exact full-N Gamma-Poisson NB parallel-analysis null edges (zero cell subsampling).
+
+    ``hold``: whether there is room for one draw, 4 bytes for nearly each count that is not 0.
+    """
     device = L_safe.device
     gen = torch.Generator(device=device)
     gen.manual_seed(seed + 77)
-    n_null = min(N, 15_000)
     act_g = torch.nonzero(p_glob > 0, as_tuple=False).squeeze(-1)
     if act_g.numel() == 0:
         return None
@@ -1212,81 +1199,195 @@ def _sample_exact_nb_null_edges(
 
     s0_norm_max = 0.0
     s1_norm_max = 0.0
-    ch = max(1, min(G_n, int(6_000_000 // max(n_null, 1))))
+    cost = float((L_sorted.double().sum() * p_ord.double()).clamp(max=N).sum())          # of a draw: a gene's molecules, or a look at every droplet
 
-    for _ in range(n_draws):
-        if n_null < N:
-            sub = torch.randperm(N, device=device, generator=gen)[:n_null]
-            L_n = L_sorted[sub]
-        else:
-            L_n = L_sorted
+    # Counts are drawn slab by slab, in time and memory that grow with the nonzeros: no droplet is left out, however
+    # many there are.  Counts that are not held are drawn again, from the same seed, each time they are asked for.
+    from ._ambient import _added
 
-        rl, cl, vl = [], [], []
-        for s in range(0, G_n, ch):
-            e = min(G_n, s + ch)
-            mu_ch = L_n[:, None] * p_ord[s:e][None, :]
-            th_ch = th_ord[s:e][None, :]
-            gam = torch._standard_gamma(th_ch.expand_as(mu_ch), generator=gen) / th_ch
-            cnt = torch.poisson((mu_ch * gam).clamp(min=0.0, max=1e6), generator=gen)
-            nz = torch.nonzero(cnt > 0, as_tuple=False)
-            if nz.numel() > 0:
-                rl.append(nz[:, 0].to(torch.int32))
-                cl.append((nz[:, 1] + s).to(torch.int32))
-                vl.append(cnt[nz[:, 0], nz[:, 1]])
-        if len(rl) == 0:
-            continue
-        rn = torch.cat(rl)
-        cn = torch.cat(cl)
-        vn = torch.cat(vl)
-        dy_nz, cm_n, v_n, U_Ln, V_bn = _asinh_pearson_stats_coo(rn, cn, vn, n_null, G_n, theta_scalar)
-        # Apply the data's OWN gene variance weights w_ord so every column of the null matrix
-        # has the exact same noise variance w_ord_g^2 as the data matrix (eliminating bulk mismatch!)
-        act_n = v_n > 1e-6
-        wn_g = torch.where(act_n, w_ord / torch.sqrt(v_n.clamp(min=1e-6)), torch.zeros_like(w_ord))
-        Dn_csr, Dn_csr_T = _build_int32_csr_pair(rn, cn, dy_nz * wn_g[cn.long()], n_null, G_n)
-        V_bn_w = V_bn * wn_g.double()[:, None]
-        V_bn_wf = V_bn_w.float()
-        U_Lnf = U_Ln.float()
-        cm_nw = cm_n * wn_g
-        if (N > G_n) and G_n >= 4:
-            cm_nw64 = cm_nw.double()
+    on_card, th = device.type != "cpu", max(float(theta_scalar), 1.0)
+    rows = max(64, min(N, int((_NULL_SLAB if on_card else _NULL_SLAB // _NULL_CREW) * N / max(cost, 1.0))))
+    slabs = [(a, min(a + rows, N)) for a in range(0, N, rows)]
+    for draw in range(n_draws):
+        held: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
-            def ata_n(V):
-                H = _csr_mm(Dn_csr, V) - U_Lnf @ (V_bn_wf.T @ V) - (cm_nw @ V)[None, :]
-                Hd = H.double()
-                return (
-                    _csr_mm(Dn_csr_T, H).double()
-                    - V_bn_w @ (U_Ln.T @ Hd)
-                    - cm_nw64[:, None] * Hd.sum(dim=0, keepdim=True)
-                )
+        def counts(slab: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Start of every row, genes, and counts."""
+            if slab in held:
+                return held[slab]
+            a, b = slabs[slab]
+            row, gene, x = _draw_nb(L_sorted[a:b], p_ord, th_ord, (seed, draw, slab))
+            short = on_card and G_n <= 32_767 and (not len(x) or float(x.max()) <= 32_767)          # four bytes for each count, else eight
+            found = torch.searchsorted(row, torch.arange(b - a + 1, device=device), out_int32=True), gene.to(torch.int16 if short else torch.int32), x.to(torch.int16 if short else torch.float32)
+            if hold:
+                held[slab] = found
+            return found
 
-            Sn_rec, _, _ = _fused_block_krylov_ata_svd(
-                ata_n, G_n, min(2, G_n), device, gen, q_min=4, q_max=12, oversample=10, tol=2e-3
-            )
-            Sn = Sn_rec.float()
-        else:
-            r_n = min(16, max(2, min(n_null, G_n) - 1))
+        # Depths and shares are those of the draw, as those of real droplets are their own: else a gene of which nothing was
+        # drawn keeps the residual that its depths would give it, and thousands of such genes look like a component.
+        depth = torch.empty(N, dtype=torch.float64, device=device)
 
-            def mv_n(V):
-                return _csr_mm(Dn_csr, V) - U_Lnf @ (V_bn_wf.T @ V) - (cm_nw @ V)[None, :]
+        def molecules(slab: int) -> tuple[torch.Tensor]:
+            start, gene, x = counts(slab)
+            depth[slice(*slabs[slab])] = _added((len(start) - 1,), _row_ids(start), x.double())
+            return (_added((G_n,), gene.long(), x.double()),)
 
-            def mvt_n(U):
-                return _csr_mm(Dn_csr_T, U) - V_bn_wf @ (U_Lnf.T @ U) - cm_nw[:, None] * U.sum(dim=0, keepdim=True)
+        share, = _total(molecules, len(slabs), device)
+        depth.clamp_(min=1.0)
+        depth, share = depth.float(), (share / depth.sum()).float()
+        U_L, V_b = _eval_zero_offset_factors(depth, share / th, _ASINH_SCALE, math.sqrt(th) / _ASINH_SCALE)
+        residuals = lambda slab, start, gene, x: _asinh_pearson_delta(x.float(), depth[slice(*slabs[slab])][_row_ids(start)] * share[gene.long()], 1.0 / th)
+        matrices: dict[int, sp.csr_matrix] = {}
 
-            _, Sn, _ = _converged_power_svd(mv_n, mvt_n, G_n, r_n, device, gen, min_iter=3, max_iter=12, tol=2e-3)
-        wiener_null = torch.where(act_n, w_ord, torch.zeros_like(w_ord))
-        c_max_n = max(float(wiener_null.max().item()), 1e-6)
-        e_null = max(float((wiener_null ** 2).sum().item()), 1e-12)
-        denom_bulk = c_max_n * math.sqrt(float(n_null)) + math.sqrt(e_null)
-        denom_r1 = c_max_n * math.sqrt(float(n_null))
-        s0_norm_max = max(s0_norm_max, float(Sn[0].item()) / max(denom_r1, 1e-12))
-        s1_val = float(Sn[1].item()) if Sn.numel() >= 2 else float(Sn[0].item())
-        s1_norm_max = max(s1_norm_max, s1_val / denom_bulk)
-        del Dn_csr, Dn_csr_T, rn, cn, vn, dy_nz, U_Ln, V_bn
+        def matrix(slab: int) -> sp.csr_matrix:
+            """The residuals of a slab for a processor, that multiplies faster than it finds logarithms again."""
+            if slab not in matrices:
+                start, gene, x = counts(slab)
+                found = sp.csr_matrix((residuals(slab, start, gene, x).float().numpy(), gene.numpy(), start.numpy()), shape=(len(start) - 1, G_n), copy=False)
+                held.pop(slab, None)
+                if not hold:
+                    return found
+                matrices[slab] = found
+            return matrices[slab]
 
-    if s0_norm_max <= 0.0:
-        return None
-    return s0_norm_max, s1_norm_max
+        def moments(slab: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            basis = U_L[slice(*slabs[slab])]
+            if not on_card:
+                X = matrix(slab)
+                sums = lambda v: torch.from_numpy(np.bincount(X.indices, v, G_n).astype(np.float64))
+                return sums(X.data), sums(np.square(X.data, dtype=np.float64)), torch.from_numpy(X.T @ basis.numpy())
+            start, gene, x = counts(slab)
+            y, row, gene = residuals(slab, start, gene, x).double(), _row_ids(start), gene.long()
+            return _added((G_n,), gene, y), _added((G_n,), gene, y * y), _gram_rows(G_n, gene, row, y, basis)
+
+        y1, y2, yu = _total(moments, len(slabs), device)
+        total = y1 - V_b @ U_L.sum(dim=0)
+        square = y2 + ((V_b @ (U_L.T @ U_L)) * V_b).sum(dim=1) - 2.0 * (V_b * yu).sum(dim=1)
+        var = ((square - total * total / N) / N).clamp(min=1e-6)
+        alive = var > 1e-6
+        scale = torch.where(alive, w_ord.double() / var.sqrt(), torch.zeros_like(var))
+        V_w, mean_w = V_b * scale[:, None], total / N * scale
+
+        def ata_drawn(V: torch.Tensor) -> torch.Tensor:
+            Vd = V.double()
+            low, shift = V_w.T @ Vd, mean_w @ Vd
+
+            Vs = None if on_card else (Vd * scale[:, None]).float().numpy()
+
+            def part(slab: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                a, b = slabs[slab]
+                H = -(U_L[a:b] @ low) - shift
+                if not on_card:
+                    X = matrix(slab)
+                    H += torch.from_numpy(X @ Vs)
+                    back = torch.from_numpy(X.T @ H.float().numpy()).double() * scale[:, None]
+                else:
+                    start, gene, x = counts(slab)
+                    y, gene = residuals(slab, start, gene, x).double() * scale[gene.long()], gene.to(torch.int32)
+                    X, X_T = _build_int32_csr_pair(_row_ids(start).to(torch.int32), gene, y, b - a, G_n, assume_row_sorted=True)
+                    H = H + _csr_mm(X, Vd)
+                    back = _csr_mm(X_T, H)
+                return back, U_L[a:b].T @ H, H.sum(dim=0)
+
+            back, low_h, sum_h = _total(part, len(slabs), device)
+            return back - V_w @ low_h - mean_w[:, None] * sum_h
+
+        top = _fused_block_krylov_ata_svd(ata_drawn, G_n, min(2, G_n), device, gen, q_min=4, q_max=12, oversample=10, tol=2e-3)[0]
+        kept = torch.where(alive, w_ord, torch.zeros_like(w_ord))
+        c_max, energy = max(float(kept.max()), 1e-6), max(float((kept ** 2).sum()), 1e-12)
+        s0_norm_max = max(s0_norm_max, float(top[0]) / (c_max * math.sqrt(N)))
+        s1_norm_max = max(s1_norm_max, float(top[min(1, len(top) - 1)]) / (c_max * math.sqrt(N) + math.sqrt(energy)))
+        held.clear()
+        matrices.clear()
+    if on_card:
+        release_memory(device)
+    else:
+        return_freed_pages()
+    return (s0_norm_max, s1_norm_max) if s0_norm_max > 0.0 else None
+
+
+_FIRST_MARGIN = 1.08             # the first component stands out by so much from the largest that chance made in three draws: depth moves it, by up to 7 % in 112 matrices without structure
+_WIDTHS = 10.0                   # all others by so many widths of the law of chance: 6 was the most in the same matrices
+
+
+def _stand_out(S: torch.Tensor, first: float, others: float, n: int, genes: int) -> int:
+    """How many singular values ``S`` exceed what chance makes (``first``, for the first of them, and ``others``).
+
+    The largest singular value of noise [n, genes] is sqrt(n) + sqrt(genes), and differs from draw to draw by about
+    (1 / sqrt(n) + 1 / sqrt(genes))^(1/3) / 2 (Tracy and Widom; Johnstone 2001): the larger the matrix, the smaller a component can be told from chance.
+    """
+    a, b = math.sqrt(max(n, 1)), math.sqrt(max(genes, 1))
+    margin = 1.0 + _WIDTHS * (1.0 / a + 1.0 / b) ** (1.0 / 3.0) / (2.0 * (a + b))
+    least = torch.full_like(S, margin * others)
+    least[:1] = max(_FIRST_MARGIN, margin) * first
+    return int((S > least).sum())
+
+
+
+
+def _room_for_null(mat: RowBlockMatrix) -> bool:
+    """Whether the counts of one draw fit into half of the graphics memory that is free, and beside the slab at work."""
+    if mat.device.type != "cuda":
+        return mat.total_nnz >= 0
+    free = torch.cuda.mem_get_info(mat.device)[0] + torch.cuda.memory_reserved(mat.device) - torch.cuda.memory_allocated(mat.device)
+    return 0 <= 4 * mat.total_nnz <= free // 2
+
+
+_NULL_SLAB = 6_000_000           # counts of the null that are drawn at once
+_NULL_CREW = 16                  # on a processor side by side, by as many threads at most
+
+
+def _row_ids(start: torch.Tensor) -> torch.Tensor:
+    return torch.repeat_interleave(torch.arange(len(start) - 1, device=start.device), start.diff().long())
+
+
+def _total(work, n: int, device: torch.device) -> tuple[torch.Tensor, ...]:
+    """Sum of ``work(0), work(1), ...`` in this order: on a processor side by side, in a thread each (all that is slow in them leaves Python's lock)."""
+    add = lambda parts: tuple(functools.reduce(lambda sums, part: [x.add_(y) for x, y in zip(sums, part)], parts))
+    threads = torch.get_num_threads()
+    if device.type != "cpu" or min(n, threads) < 2:
+        return add(map(work, range(n)))
+    try:
+        with ThreadPoolExecutor(min(n, threads, _NULL_CREW), initializer=torch.set_num_threads, initargs=(1,)) as crew:
+            return add(crew.map(work, range(n)))
+    finally:
+        torch.set_num_threads(threads)
+
+
+def _draw_nb(depth: torch.Tensor, p: torch.Tensor, theta: torch.Tensor, seed: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact draw of negative binomial counts with means depth_i p_g and sizes theta_g: (row, gene, count) of all that are not 0, by row and gene.
+
+    Such a count is a Poisson number of clusters, theta log(1 + mean / theta) of them on average, whose sizes follow the
+    logarithmic law (Quenouille 1949).  There are never more clusters than the Poisson law of the mean itself would give, which
+    is drawn gene by gene without a look at any zero; each is kept with the chance that is left.  Sizes: Kemp (1981).
+    A gene with more molecules than droplets takes less when each droplet draws its rate and its count: the same law.
+    """
+    device, G = depth.device, len(p)
+    gen = torch.Generator(device=device).manual_seed(int(np.random.SeedSequence([s & 0xFFFFFFFF for s in seed]).generate_state(1, np.uint64)[0] >> 1))
+    depth, p, theta = depth.double(), p.double(), theta.double()
+    uniform = lambda n: torch.rand(n, dtype=torch.float64, device=device, generator=gen)
+    total = depth.sum()
+    full = torch.nonzero(total * p > len(depth)).squeeze(1)
+    rate = torch._standard_gamma(theta[full].expand(len(depth), -1), generator=gen) * (depth[:, None] * (p / theta)[full])
+    each = torch.poisson(rate, generator=gen)
+    place = torch.nonzero(each, as_tuple=True)
+    many = torch.poisson((total * p).index_fill(0, full, 0.0), generator=gen).long()
+    gene = torch.repeat_interleave(torch.arange(G, device=device), many)
+    shares = torch.from_numpy(np.cumsum(depth.cpu().numpy())).to(device) / total          # not on a graphics card, where this sum varies in its last digits from run to run
+    row = torch.searchsorted(shares, uniform(len(gene)), right=True).clamp(max=len(depth) - 1)
+    r = depth[row] * p[gene] / theta[gene]
+    grown = torch.log1p(r)
+    keep = uniform(len(r)) * r < grown
+    row, gene, grown = row[keep], gene[keep], grown[keep]
+    u, v = uniform(len(row)), 1.0 - uniform(len(row))
+    size = 1.0 + torch.floor(torch.log(v) / torch.log(-torch.expm1(-grown * u)).clamp(max=-1e-300))
+    row, gene, size = torch.cat((place[0], row)), torch.cat((full[place[1]], gene)), torch.cat((each[place], size))
+    if device.type == "cpu":
+        X = sp.csr_matrix((size.numpy(), (row.numpy(), gene.numpy())), shape=(len(depth), G))          # sums what is in one place
+        return torch.from_numpy(np.repeat(np.arange(len(depth)), np.diff(X.indptr))), torch.from_numpy(X.indices).long(), torch.from_numpy(X.data).float()
+    key, at = torch.unique(row * G + gene, return_inverse=True)
+    count = torch.zeros(len(key), dtype=torch.float64, device=device).index_add_(0, at, size)
+    return key // G, key % G, count.float()
 
 
 def _operator_fits(mat: RowBlockMatrix) -> bool:
@@ -1302,7 +1403,7 @@ def _operator_fits(mat: RowBlockMatrix) -> bool:
     if n < 0:
         return False
     need = 24 * n + 4 * (mat.n_obs + len(mat._blocks) * (mat.n_vars + 2))
-    scratch = 48 * mat.max_block_nnz
+    scratch = mat.scratch
     if need > scratch:
         return False
     if d.type == "cuda":
@@ -1337,7 +1438,7 @@ def _cpu_residual_cache(mat: RowBlockMatrix, weighted, itemsize: int):
     n = mat.total_nnz
     if n < 0:
         return None
-    scratch = 48 * mat.max_block_nnz
+    scratch = mat.scratch
     shards = len(mat._blocks)
     one = n * (itemsize + 4) + 4 * (mat.n_obs + shards)
     if one > scratch:
@@ -1362,8 +1463,6 @@ def _cpu_residual_cache(mat: RowBlockMatrix, weighted, itemsize: int):
 def _cached_mm(matrix, dense: torch.Tensor) -> torch.Tensor:
     if torch.is_tensor(matrix):
         return _csr_mm(matrix, dense)
-    # Preserve the original float64 sparse product, including the exact order
-    # of the stored rows. The packed binary32 marks expand without rounding.
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=UserWarning)
         sparse = torch.sparse_csr_tensor(
@@ -1371,6 +1470,340 @@ def _cached_mm(matrix, dense: torch.Tensor) -> torch.Tensor:
             torch.from_numpy(matrix.data).double(), size=matrix.shape,
         )
     return _csr_mm(sparse, dense)
+
+
+def _invert_cloglog_1d(target: np.ndarray, other: np.ndarray) -> np.ndarray:
+    o = np.sort(np.asarray(other, np.float64))
+    o = o[o > 0.0]
+    if len(o) == 0:
+        return np.zeros_like(target, dtype=np.float64)
+    n_bins = 256
+    if len(o) > n_bins:
+        lo_o, hi_o = math.log(o[0]), math.log(o[-1])
+        b = np.minimum(((np.log(o) - lo_o) / max(hi_o - lo_o, 1e-12) * n_bins).astype(np.int64), n_bins - 1)
+        wb = np.bincount(b, minlength=n_bins).astype(np.float64)
+        ob = np.bincount(b, weights=o, minlength=n_bins)
+        nz = wb > 0.0
+        o, w = ob[nz] / wb[nz], wb[nz]
+    else:
+        w = np.ones(len(o), dtype=np.float64)
+    lo = math.log(max(float(target.min()), 1e-300) / max(float((o * w).sum()), 1e-300))
+    hi = lo + 1.0
+    max_t = float(target.max())
+    cap_u = 512.0
+    while float(-(w * np.expm1(-np.minimum(math.exp(hi) * o, cap_u))).sum()) < max_t and hi < 64.0:
+        hi += 2.0
+    g = np.linspace(lo - 1e-9, hi, 512)
+    vals = -(w[None, :] * np.expm1(-np.minimum(np.exp(g[:, None]) * o[None, :], cap_u))).sum(1)
+    t = np.interp(target, vals, g)
+    tgt = np.asarray(target, dtype=np.float64)
+    t_lim = 32.0
+    for _ in range(3):
+        et = np.exp(np.clip(t, -t_lim, t_lim))
+        f_v = np.empty_like(t)
+        fp_v = np.empty_like(t)
+        step_a = 512
+        for a in range(0, len(t), step_a):
+            u = et[a : a + step_a, None] * o[None, :]
+            em = np.exp(-np.minimum(u, cap_u))
+            f_v[a : a + step_a] = (w[None, :] * (1.0 - em)).sum(1)
+            fp_v[a : a + step_a] = (w[None, :] * u * em).sum(1)
+        t = np.clip(t - (f_v - tgt) / np.maximum(fp_v, 1e-300), -t_lim, t_lim)
+    return np.exp(t)
+
+
+def _fit_cloglog_marginals(rsum: np.ndarray, csum: np.ndarray, max_iter: int = 16) -> tuple[np.ndarray, np.ndarray]:
+    N, G = len(rsum), len(csum)
+    H = float(rsum.sum())
+    if H <= 0.0:
+        return np.ones(N, dtype=np.float64), np.full(G, 1.0 / max(G, 1), dtype=np.float64)
+    eps_r = 1.0 / float(G + 1)
+    eps_c = 1.0 / float(N + G)
+    rt = np.clip((1.0 - eps_r) * rsum + 0.5 * eps_r * float(G), 1e-9, G * (1.0 - 1e-9))
+    ct = np.clip((1.0 - eps_c) * csum + eps_c * (H / max(G, 1)), 1e-9, N * (1.0 - 1e-9))
+    beta = ct / max(float(ct.sum()), 1e-300)
+    alpha = _invert_cloglog_1d(rt, beta)
+    for _ in range(max_iter):
+        b_new = _invert_cloglog_1d(ct, alpha)
+        b_new /= max(float(b_new.sum()), 1e-300)
+        a_new = _invert_cloglog_1d(rt, b_new)
+        chg = float(np.max(np.abs(np.log(np.maximum(a_new, 1e-300) / np.maximum(alpha, 1e-300)))))
+        alpha, beta = a_new, b_new
+        if chg < 1e-6:
+            break
+    alpha = _invert_cloglog_1d(rt, beta)
+    return alpha, beta
+
+
+def _lowrank_cloglog_factors(alpha: np.ndarray, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``1 - exp(-alpha_i beta_g)`` as a product U_i V_g: read, linearly in both logarithms, from a table with 32 steps per log unit.
+
+    The table's points do not depend on which rows are asked for, so that a cell gets the same alone as among others.
+    """
+    la = np.log(np.maximum(alpha, 1e-30))
+    lb = np.log(np.maximum(beta, 1e-30))
+    ga, gb = (np.arange(math.floor(32 * v.min()), math.floor(32 * v.max()) + 2) / 32 for v in (la, lb))
+    K_grid = -np.expm1(-np.minimum(np.exp(ga[:, None] + gb[None, :]), 512.0))
+    Ug, Sg, Vgt = np.linalg.svd(K_grid, full_matrices=False)
+    keep = Sg > 1e-8 * max(float(Sg[0]), 1e-30)
+    r = max(1, int(keep.sum()))
+    Ug = Ug[:, :r] * np.sqrt(Sg[:r])[None, :]
+    Vg = Vgt[:r, :].T * np.sqrt(Sg[:r])[None, :]
+    Ua = np.column_stack([np.interp(la, ga, Ug[:, k]) for k in range(r)])
+    Vb = np.column_stack([np.interp(lb, gb, Vg[:, k]) for k in range(r)])
+    return Ua, Vb
+
+
+def _is_strictly_binary_blocks(mat: RowBlockMatrix, phi_cell: torch.Tensor) -> bool:
+    if mat.n_obs == 0 or mat.n_vars == 0:
+        return False
+    if bool(((phi_cell - 1.0).abs() > 1e-4).any().item()):
+        return False
+    has_nz = False
+    for _, _, _, _, vl in mat.iter_blocks():
+        if vl.numel() > 0:
+            has_nz = True
+            if not bool((vl == 1.0).all().item()):
+                return False
+    return has_nz
+
+
+def _binary_cloglog_svd(
+    mat: RowBlockMatrix,
+    batch_idx: torch.Tensor | None,
+    n_batches: int,
+    K_fixed: int | None,
+    compute_null: bool,
+    seed: int,
+) -> dict:
+    """Bernoulli complementary log-log (cloglog) SVD for binary 0/1 presence matrices: what depth and gene frequency expect is taken off as a product of few factors."""
+    device = mat.device
+    N, G = mat.n_obs, mat.n_vars
+    rsum_t = torch.zeros(N, dtype=torch.float64, device=device)
+    csum_t = torch.zeros(G, dtype=torch.float64, device=device)
+    for r0, r1, rl, cl, vl in mat.iter_blocks():
+        if rl.numel() > 0:
+            rsum_t[r0:r1].scatter_add_(0, rl.long(), vl.double())
+            csum_t.scatter_add_(0, cl.long(), vl.double())
+    rsum = rsum_t.detach().cpu().numpy()
+    csum = csum_t.detach().cpu().numpy()
+    alpha, beta = _fit_cloglog_marginals(rsum, csum)
+    Ua_np, Vb_np = _lowrank_cloglog_factors(alpha, beta)
+    cm_res_np = (csum - (Ua_np.sum(axis=0) @ Vb_np.T)) / float(max(N, 1))
+    Ua_t = torch.as_tensor(Ua_np, dtype=torch.float64, device=device)
+    Vb_t = torch.as_tensor(Vb_np, dtype=torch.float64, device=device)
+    cm_res_t = torch.as_tensor(cm_res_np, dtype=torch.float64, device=device)
+
+    UtB_t = torch.zeros((Ua_t.shape[1], G), dtype=torch.float64, device=device)
+    for r0, r1, rl, cl, vl in mat.iter_blocks():
+        if rl.numel() > 0:
+            UtB_t.index_add_(1, cl.long(), (Ua_t[r0 + rl.long()] * vl.double()[:, None]).T)
+    p2_col = (((Ua_t.T @ Ua_t) @ Vb_t.T) * Vb_t.T).sum(dim=0)
+    bp_col = (UtB_t * Vb_t.T).sum(dim=0)
+    col_r2 = (csum_t - 2.0 * bp_col + p2_col - float(N) * cm_res_t.square()).clamp(min=0.0)
+    act_mask = csum_t >= 2.0
+    w_g64 = torch.where(act_mask, torch.rsqrt((col_r2 / float(max(N, 1))).clamp(min=1.0 / float(max(N, 1)))), torch.zeros_like(csum_t))
+    w_g = w_g64.float()
+    Vbw_t = Vb_t * w_g64[:, None]
+    cmw_t = cm_res_t * w_g64
+    wiener_data = act_mask.float()
+    n_sel = int(act_mask.sum().item())
+
+    Qb_t = QtR_w = None
+    if batch_idx is not None and n_batches > 1:
+        b_np = batch_idx.detach().cpu().numpy().astype(np.int64)
+        b_oh = np.eye(n_batches, dtype=np.float64)[b_np]
+        b_c = b_oh - b_oh.mean(axis=0, keepdims=True)
+        Qb_np, Rb_qr = np.linalg.qr(b_c, mode="reduced")
+        Qb_np = Qb_np[:, np.abs(np.diag(Rb_qr)) > 1e-10 * max(float(np.abs(Rb_qr[0, 0])), 1e-30)] if Qb_np.shape[1] > 0 else Qb_np[:, :0]
+        if Qb_np.shape[1] > 0:
+            Qb_t = torch.as_tensor(Qb_np, dtype=torch.float64, device=device)
+            QtB_b = torch.zeros((Qb_t.shape[1], G), dtype=torch.float64, device=device)
+            for r0, r1, rl, cl, vl in mat.iter_blocks():
+                if rl.numel() > 0:
+                    QtB_b.index_add_(1, cl.long(), (Qb_t[r0 + rl.long()] * vl.double()[:, None]).T)
+            QtR_w = (QtB_b - (Qb_t.T @ Ua_t) @ Vb_t.T) * w_g64[None, :]
+
+    single_sh = len(mat._blocks) == 1
+    B_csr = B_csr_T = None
+    if single_sh:
+        _, _, rl0, cl0, vl0 = next(mat.iter_blocks())
+        if device.type == "cpu":
+            crow0 = torch.searchsorted(rl0.contiguous(), torch.arange(N + 1, dtype=rl0.dtype), out_int32=True)
+            B_csr = sp.csr_matrix(((vl0 * w_g[cl0.long()]).numpy(), cl0.numpy(), crow0.numpy()), shape=(N, G), copy=False)
+        else:
+            B_csr, B_csr_T = _build_int32_csr_pair(rl0, cl0, (vl0 * w_g[cl0.long()]).double(), N, G, assume_row_sorted=True)
+
+    def mv(V: torch.Tensor, within: bool = True) -> torch.Tensor:
+        Vd = V.double()
+        low = Ua_t @ (Vbw_t.T @ Vd) + (cmw_t @ Vd)[None, :]
+        if within and Qb_t is not None and QtR_w is not None:
+            low = low + Qb_t @ (QtR_w @ Vd)
+        if single_sh and B_csr is not None:
+            sp_v = _cpu_spmm(B_csr, Vd, False) if device.type == "cpu" else _csr_mm(B_csr, Vd)
+            return (sp_v - low).float()
+        out = (-low).clone()
+        WV = w_g64[:, None] * Vd
+        for r0, r1, rl, cl, vl in mat.iter_blocks():
+            if rl.numel() > 0:
+                fb = _build_int32_csr_forward(rl, cl, vl.double(), r1 - r0, G)
+                out[r0:r1] += _csr_mm(fb, WV)
+        return out.float()
+
+    def mvt(U: torch.Tensor) -> torch.Tensor:
+        Ud = U.double()
+        low = Vbw_t @ (Ua_t.T @ Ud) + cmw_t[:, None] * Ud.sum(dim=0, keepdim=True)
+        if Qb_t is not None and QtR_w is not None:
+            low = low + QtR_w.T @ (Qb_t.T @ Ud)
+        if single_sh and B_csr is not None:
+            sp_u = _cpu_spmm(B_csr, Ud, True) if device.type == "cpu" else _csr_mm(B_csr_T, Ud)
+            return (sp_u - low).float()
+        out = torch.zeros((G, U.shape[1]), dtype=torch.float64, device=device)
+        for r0, r1, rl, cl, vl in mat.iter_blocks():
+            if rl.numel() > 0:
+                _, rb = _build_int32_csr_pair(rl, cl, vl.double(), r1 - r0, G, assume_row_sorted=True)
+                out += _csr_mm(rb, Ud[r0:r1])
+        return (out * w_g64[:, None] - low).float()
+
+    rank_lim = max(2, min(N, G) - 2)
+    s0_edge = s1_edge = None
+    tau_null = 0.0
+    if K_fixed is None and compute_null and n_sel > 0:
+        n_null = N
+        rng_n = np.random.default_rng(seed + 77)
+        a_sorted = np.sort(alpha)[::-1]
+        b_sorted = np.sort(beta[csum >= 2.0])[::-1]
+        G_n = len(b_sorted)
+        s0_n_max = 0.0
+        s1_n_max = 0.0
+        gen_t = torch.Generator(device=device)
+        gen_t.manual_seed(seed + 77)
+        a_sum = max(float(a_sorted.sum()), 1e-30)
+        a_cdf = np.cumsum(a_sorted) / a_sum
+        a_cdf[-1] = 1.0
+        for _ in range(3):
+            rl_l, cl_l = [], []
+            if N <= 16_384:
+                ch_g = max(1, min(G_n, 4_194_304 // max(N, 1)))
+                for g0 in range(0, G_n, ch_g):
+                    g1 = min(G_n, g0 + ch_g)
+                    cnt = rng_n.poisson(np.minimum(a_sorted[:, None] * b_sorted[None, g0:g1], 512.0))
+                    rr, cc = np.nonzero(cnt)
+                    if len(rr):
+                        rl_l.append(rr.astype(np.int32))
+                        cl_l.append((cc + g0).astype(np.int32))
+            else:
+                # Exact draw over all N cells in O(nnz): a place holds something if at least one of a Poisson number of molecules falls there
+                m_g = rng_n.poisson(a_sum * b_sorted)
+                for g0 in range(0, G_n, 512):
+                    g1 = min(G_n, g0 + 512)
+                    tot_m = int(m_g[g0:g1].sum())
+                    if tot_m == 0:
+                        continue
+                    rc = np.searchsorted(a_cdf, rng_n.random(tot_m), side="right").clip(0, N - 1).astype(np.int32)
+                    cc = np.repeat(np.arange(g0, g1, dtype=np.int32), m_g[g0:g1])
+                    uk = np.unique(rc.astype(np.int64) * G_n + cc.astype(np.int64))
+                    rl_l.append((uk // G_n).astype(np.int32))
+                    cl_l.append((uk % G_n).astype(np.int32))
+            if not rl_l:
+                continue
+            rn = np.concatenate(rl_l)
+            cn = np.concatenate(cl_l)
+            Bn = sp.csr_matrix((np.ones(len(rn), dtype=np.float32), (rn, cn)), shape=(n_null, G_n))
+            cs_n = np.asarray(Bn.sum(0)).ravel().astype(np.float64)
+            rs_n = np.asarray(Bn.sum(1)).ravel().astype(np.float64)
+            an, bn = _fit_cloglog_marginals(rs_n, cs_n, max_iter=12)
+            Uan, Vbn = _lowrank_cloglog_factors(an, bn)
+            cmn = (cs_n - (Uan.sum(axis=0) @ Vbn.T)) / float(n_null)
+            UtBn = np.asarray((Bn.T @ Uan).T, dtype=np.float64)
+            cr2_n = np.maximum(cs_n - 2.0 * np.sum(UtBn * Vbn.T, axis=0) + np.sum(((Uan.T @ Uan) @ Vbn.T) * Vbn.T, axis=0) - float(n_null) * (cmn * cmn), 0.0)
+            act_n = cs_n >= 2.0
+            wn = np.where(act_n, 1.0 / np.sqrt(np.maximum(cr2_n / float(n_null), 1.0 / float(n_null))), 0.0)
+            Bn_w = (Bn @ sp.diags(wn)).tocsr()
+            Uan_t = torch.as_tensor(Uan, dtype=torch.float64, device=device)
+            Vbnw_t = torch.as_tensor(Vbn * wn[:, None], dtype=torch.float64, device=device)
+            cmnw_t = torch.as_tensor(cmn * wn, dtype=torch.float64, device=device)
+            if device.type == "cuda":
+                Bn_f, Bn_r = _build_int32_csr_pair(
+                    torch.from_numpy(rn).to(device), torch.from_numpy(cn).to(device),
+                    torch.as_tensor(wn[cn], dtype=torch.float64, device=device), n_null, G_n
+                )
+                mv_n = lambda V: (_csr_mm(Bn_f, V.double()) - Uan_t @ (Vbnw_t.T @ V.double()) - (cmnw_t @ V.double())[None, :]).float()
+                mvt_n = lambda U: (_csr_mm(Bn_r, U.double()) - Vbnw_t @ (Uan_t.T @ U.double()) - cmnw_t[:, None] * U.double().sum(dim=0, keepdim=True)).float()
+            else:
+                mv_n = lambda V: (_cpu_spmm(Bn_w, V.double(), False) - Uan_t @ (Vbnw_t.T @ V.double()) - (cmnw_t @ V.double())[None, :]).float()
+                mvt_n = lambda U: (_cpu_spmm(Bn_w, U.double(), True) - Vbnw_t @ (Uan_t.T @ U.double()) - cmnw_t[:, None] * U.double().sum(dim=0, keepdim=True)).float()
+            # As many trial vectors as for the data: with fewer, the largest values of noise, which lie close together, are found too small.
+            _, Sn, _ = _converged_power_svd(mv_n, mvt_n, G_n, min(min(50, rank_lim) + 14, max(2, min(n_null, G_n) - 1)), device, gen_t, min_iter=3, max_iter=6, tol=2e-3)
+            e_n = max(float(act_n.sum()), 1.0)
+            s0_n_max = max(s0_n_max, float(Sn[0].item()) / math.sqrt(float(n_null)))
+            s1_v = float(Sn[1].item()) if Sn.numel() >= 2 else float(Sn[0].item())
+            s1_n_max = max(s1_n_max, s1_v / (math.sqrt(float(n_null)) + math.sqrt(e_n)))
+        if s0_n_max > 0.0:
+            sc_d = math.sqrt(float(N)) + math.sqrt(max(float(n_sel), 1.0))
+            sc_r1 = math.sqrt(float(N))
+            s0_edge = max(s0_n_max * sc_r1, s1_n_max * sc_d)
+            s1_edge = s1_n_max * sc_d
+            tau_null = s1_edge
+
+    U_full = S_vals = V_full = None
+    k_try = min(K_fixed, rank_lim) if K_fixed is not None else min(50, rank_lim)
+    K_raw = k_try
+    while True:
+        r_sub = min(k_try + 14, max(2, min(N, G) - 1))
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed + 31)
+        U_full, S_vals, V_full = _converged_power_svd(mv, mvt, G, r_sub, device, gen, min_iter=3, max_iter=6, tol=2e-3, col_priority=wiener_data.double() + 1e-6)
+        if K_fixed is not None or s1_edge is None:
+            K_raw = min(k_try, S_vals.numel())
+            break
+        m_cmp = min(k_try, S_vals.numel())
+        # Noise of presence is not alike in all places (where nearly every cell shows a gene, the few that do not lie far out), so
+        # that the widths of the law of alike noise do not hold: all components have the margin of the first.
+        edges = torch.full((m_cmp,), s1_edge, dtype=S_vals.dtype, device=device)
+        edges[0] = s0_edge
+        K_raw = int((S_vals[:m_cmp] > _FIRST_MARGIN * edges).sum())
+        if K_raw < m_cmp or k_try >= rank_lim:
+            break
+        k_try = min(rank_lim, 128 if k_try < 128 else k_try * 2)
+
+    K_star = min(K_fixed, S_vals.numel()) if K_fixed is not None else (min(rank_lim, K_raw) if s1_edge is not None else min(rank_lim, S_vals.numel()))
+    S_k = S_vals[:K_star]
+    V_k = V_full[:, :K_star]
+    if K_star == 0:
+        U_k = torch.empty((N, 0), dtype=torch.float32, device=device)
+        Z = torch.empty((N, 0), dtype=torch.float32, device=device)
+    else:
+        U_k = mv(V_k) / S_k.clamp(min=1e-12)[None, :]
+        # Differences between batches do not choose the components, but stay in the coordinates: the alignment takes them off without
+        # moving a cell type that only one batch has, and new cells are placed by the same formula.
+        Z = mv(V_k, within=False)
+    b_sum = max(float(beta.sum()), 1e-30)
+    p_glob = torch.as_tensor(beta / b_sum, dtype=torch.float32, device=device)
+    L_safe = torch.as_tensor(np.maximum(alpha, 1.0), dtype=torch.float32, device=device)
+    L_ref = float(np.median(np.maximum(alpha, 1.0)))
+    cm_w = cmw_t.float()
+    return {
+        "Z": Z,
+        "U": U_k,
+        "S": S_k,
+        "V": V_k,
+        "cm_w": cm_w,
+        "w_g": w_g,
+        "gene_weight": wiener_data,
+        "gene_significance": wiener_data,
+        "gene_amplitude": wiener_data,
+        "gene_within_batch_share": torch.ones_like(wiener_data),
+        "p_glob": p_glob,
+        "th_med": b_sum,
+        "L_ref": L_ref,
+        "L": L_safe,
+        "K_star": K_star,
+        "K_raw": K_raw,
+        "tau_null": tau_null,
+        "n_selected_genes": n_sel,
+        "emb_mode": "binary_cloglog",
+    }
 
 
 def anscombe_nb_svd(
@@ -1383,9 +1816,11 @@ def anscombe_nb_svd(
     compute_null: bool = True,
     seed: int = 0,
 ):
-    """Row-block streamed asinh-NB-Pearson SVD with adaptive self-stopping rank (up to K_max=128)."""
+    """Row-block streamed asinh-NB-Pearson SVD with dynamic uncapped self-stopping rank."""
     device = mat.device
     N, G = mat.n_obs, mat.n_vars
+    if _is_strictly_binary_blocks(mat, phi_cell):
+        return _binary_cloglog_svd(mat, batch_idx, n_batches, K_fixed, compute_null, seed)
     if theta_g is None:
         th_med = 10.0
         theta_use = torch.full((G,), 10.0, dtype=torch.float32, device=device)
@@ -1402,15 +1837,13 @@ def anscombe_nb_svd(
     cm_w = cm_y * w_g
     cm_w64 = cm_w.double()
     V_b_w = V_b * w_g.double()[:, None]
-    V_b_wf = V_b_w.float()
-    U_Lf = U_L.float()
     inv_th = 1.0 / max(float(th_med), 1.0)
 
-    K_max = min(128, max(2, min(N, G) - 2))
+    rank_lim = max(2, min(N, G) - 2)
     tau_null = 0.0
     s0_edge = s1_edge = None
     if K_fixed is None and compute_null:
-        edges = _sample_exact_nb_null_edges(L_safe, p_glob, theta_use, wiener_data, th_med, N, G, n_draws=3, seed=seed)
+        edges = _sample_exact_nb_null_edges(L_safe, p_glob, theta_use, wiener_data, th_med, N, G, n_draws=3, seed=seed, hold=_room_for_null(mat))
         if edges is not None:
             s0_norm, s1_norm = edges
             c_max_d = max(float(wiener_data.max().item()), 1e-6)
@@ -1429,21 +1862,28 @@ def anscombe_nb_svd(
         return _asinh_pearson_delta(val / phi_cell[row], L_safe[row] * p_glob[col], inv_th) * w_g[col]
 
     use_fused_krylov = (N > G) and (G >= 4)
-    cached = None if (single_shard or use_fused_krylov) else _operator_cache(mat, _weighted)
+    cached = None if single_shard else _operator_cache(mat, _weighted)
     if not single_shard and use_fused_krylov and device.type == "cpu":
         cached = _cpu_residual_cache(mat, _weighted, max(w_g.element_size(), phi_cell.element_size()))
     if single_shard:
         r0, r1, rl, cl, _ = next(mat.iter_blocks())
-        D_csr, D_csr_T = _build_int32_csr_pair(rl, cl, (dy_nz_single * w_g[cl.long()]).double(), N, G, assume_row_sorted=True)
+        if device.type == "cpu":
+            crow_s = torch.searchsorted(rl.contiguous(), torch.arange(N + 1, dtype=rl.dtype), out_int32=True)
+            D_csr = sp.csr_matrix(((dy_nz_single * w_g[cl.long()]).double().numpy(), cl.numpy(), crow_s.numpy()), shape=(N, G), copy=False)
+            D_csr_T = None
+        else:
+            D_csr, D_csr_T = _build_int32_csr_pair(rl, cl, (dy_nz_single * w_g[cl.long()]).double(), N, G, assume_row_sorted=True)
         del dy_nz_single
 
         def mv(V: torch.Tensor) -> torch.Tensor:
             Vd = V.double()
-            return (_csr_mm(D_csr, Vd) - U_L @ (V_b_w.T @ Vd) - (cm_w64 @ Vd)[None, :]).float()
+            sp_v = _cpu_spmm(D_csr, Vd, False) if device.type == "cpu" else _csr_mm(D_csr, Vd)
+            return (sp_v - U_L @ (V_b_w.T @ Vd) - (cm_w64 @ Vd)[None, :]).float()
 
         def mvt(U: torch.Tensor) -> torch.Tensor:
             Ud = U.double()
-            return (_csr_mm(D_csr_T, Ud) - V_b_w @ (U_L.T @ Ud) - cm_w64[:, None] * Ud.sum(dim=0, keepdim=True)).float()
+            sp_u = _cpu_spmm(D_csr, Ud, True) if device.type == "cpu" else _csr_mm(D_csr_T, Ud)
+            return (sp_u - V_b_w @ (U_L.T @ Ud) - cm_w64[:, None] * Ud.sum(dim=0, keepdim=True)).float()
     elif cached is not None:
         def mv(V: torch.Tensor) -> torch.Tensor:
             Vd = V.double()
@@ -1460,9 +1900,11 @@ def anscombe_nb_svd(
         def mvt(U: torch.Tensor) -> torch.Tensor:
             Ud = U.double()
             out = -(V_b_w @ (U_L.T @ Ud)) - cm_w64[:, None] * Ud.sum(dim=0, keepdim=True)
-            for r0, r1, _, rev in cached:
+            for r0, r1, fwd, rev in cached:
                 if rev is not None:
                     out += _csr_mm(rev, Ud[r0:r1])
+                elif fwd is not None:
+                    out += _cached_mm(fwd.tocsc().T, Ud[r0:r1])
             return out.float()
     else:
         def mv(V: torch.Tensor) -> torch.Tensor:
@@ -1508,22 +1950,18 @@ def anscombe_nb_svd(
                 del D_blk_T, col_ord, col_s, row_bc, val_bc, vals_w
             return out.float()
 
-    if K_fixed is not None:
-        k_schedule = [min(K_fixed, K_max)]
-    else:
-        k_schedule = [k for k in (50, 128) if k < K_max] + [K_max]
-        seen = set()
-        k_schedule = [k for k in k_schedule if not (k in seen or seen.add(k))]
-
     U_full = S_vals = V_full = None
-    K_raw = k_schedule[0]
+    k_init = min(K_fixed, rank_lim) if K_fixed is not None else min(50, rank_lim)
+    K_raw = k_init
     if use_fused_krylov:
         def ata(V: torch.Tensor) -> torch.Tensor:
-            if single_shard and D_csr is not None and D_csr_T is not None:
+            if single_shard and D_csr is not None:
                 Vd = V.double()
-                Hd = _csr_mm(D_csr, Vd) - U_L @ (V_b_w.T @ Vd) - (cm_w64 @ Vd)[None, :]
+                sp_fwd = _cpu_spmm(D_csr, Vd, False) if device.type == "cpu" else _csr_mm(D_csr, Vd)
+                Hd = sp_fwd - U_L @ (V_b_w.T @ Vd) - (cm_w64 @ Vd)[None, :]
+                sp_rev = _cpu_spmm(D_csr, Hd, True) if device.type == "cpu" else _csr_mm(D_csr_T, Hd)
                 return (
-                    _csr_mm(D_csr_T, Hd)
+                    sp_rev
                     - V_b_w @ (U_L.T @ Hd)
                     - cm_w64[:, None] * Hd.sum(dim=0, keepdim=True)
                 )
@@ -1562,7 +2000,9 @@ def anscombe_nb_svd(
 
         V_rec = AV_rec = None
         k_prev_chk = 0
-        for step_i, k_try in enumerate(k_schedule):
+        step_i = 0
+        k_try = k_init
+        while True:
             gen = torch.Generator(device=device)
             gen.manual_seed(seed + 31 + 101 * step_i)
             q_min_s = 3 if K_fixed is not None else (4 if step_i == 0 else 2)
@@ -1578,18 +2018,19 @@ def anscombe_nb_svd(
                 K_raw = min(k_try, S_vals.numel())
                 break
             m_cmp = min(k_try, S_vals.numel())
-            tau_vec = torch.full((m_cmp,), s1_edge, dtype=S_vals.dtype, device=device)
-            tau_vec[0] = s0_edge
-            # tau_vec[0] = s0_edge > s1_edge = tau_vec[1:] is non-flat; count all passing components so weak multi-cluster structure is preserved.
-            K_raw = int((S_vals[:m_cmp] > 1.08 * tau_vec).sum().item())
-            if K_raw < m_cmp or k_try >= K_max:
+            K_raw = _stand_out(S_vals[:m_cmp], s0_edge, s1_edge, N, int((wiener_data > 0).sum()))
+            if K_raw < m_cmp or k_try >= rank_lim:
                 break
             k_prev_chk = m_cmp
-            keep_r = min(int(V_rec.shape[1]), 512)
+            k_next = min(rank_lim, 128 if k_try < 128 else k_try * 2)
+            keep_r = min(int(V_rec.shape[1]), max(512, k_next * 2))
             V_rec = V_rec[:, :keep_r]
             AV_rec = AV_rec[:, :keep_r]
+            k_try = k_next
+            step_i += 1
     else:
-        for k_try in k_schedule:
+        k_try = k_init
+        while True:
             r_sub = min(k_try + 14, max(2, min(N, G) - 1))
             gen = torch.Generator(device=device)
             gen.manual_seed(seed + 31)
@@ -1598,20 +2039,18 @@ def anscombe_nb_svd(
                 K_raw = min(k_try, S_vals.numel())
                 break
             m_cmp = min(k_try, S_vals.numel())
-            tau_vec = torch.full((m_cmp,), s1_edge, dtype=S_vals.dtype, device=device)
-            tau_vec[0] = s0_edge
-            # tau_vec[0] = s0_edge > s1_edge = tau_vec[1:] is non-flat; count all passing components so weak multi-cluster structure is preserved.
-            K_raw = int((S_vals[:m_cmp] > 1.08 * tau_vec).sum().item())
-            if K_raw < m_cmp or k_try >= K_max:
+            K_raw = _stand_out(S_vals[:m_cmp], s0_edge, s1_edge, N, int((wiener_data > 0).sum()))
+            if K_raw < m_cmp or k_try >= rank_lim:
                 break
+            k_try = min(rank_lim, 128 if k_try < 128 else k_try * 2)
 
     assert S_vals is not None and V_full is not None
     if K_fixed is not None:
         K_star = min(K_fixed, S_vals.numel())
     elif s1_edge is not None:
-        K_star = min(K_max, K_raw)
+        K_star = min(rank_lim, K_raw)
     else:
-        K_star = min(K_max, S_vals.numel())
+        K_star = min(rank_lim, S_vals.numel())
 
     K_star = min(K_star, S_vals.numel())
     S_k = S_vals[:K_star]
@@ -1847,6 +2286,54 @@ def project_anscombe_nb_frozen(
     Requires ``p_glob`` inside ``spec_state`` (persist alongside ``cm_w``/``w_g`` in save/load).
     """
     _st_chk = col_or_spec if isinstance(mat_or_row, RowBlockMatrix) else spec_state
+    if _st_chk is not None and _st_chk.get("emb_mode") == "binary_cloglog":
+        st = _st_chk
+        V = st["V"]
+        K = int(V.shape[1])
+        w_g = st["w_g"]
+        beta = (st["p_glob"].double() * float(st["th_med"])).detach().cpu().numpy()
+        G_v = int(V.shape[0])
+        WV = (w_g.double()[:, None] * V.double())
+        if isinstance(mat_or_row, RowBlockMatrix):
+            mat_q = mat_or_row
+            device = mat_q.device
+            N_use = mat_q.n_obs
+            rq_sum = torch.zeros(N_use, dtype=torch.float64, device=device)
+            Z_sp = torch.zeros((N_use, K), dtype=torch.float64, device=device)
+            for r0, r1, rl, cl, vl in mat_q.iter_blocks():
+                if rl.numel() > 0:
+                    vb = vl.clamp(max=1.0).double()
+                    rq_sum[r0:r1].scatter_add_(0, rl.long(), vb)
+                    if K > 0:
+                        fb = _build_int32_csr_forward(rl, cl, vb, r1 - r0, G_v)
+                        Z_sp[r0:r1] += _csr_mm(fb, WV)
+            r_np = rq_sum.detach().cpu().numpy()
+        else:
+            row_q, col_q = mat_or_row, col_or_spec
+            assert val_eff_q is not None and N_q is not None
+            device = val_eff_q.device
+            N_use = N_q
+            vb = val_eff_q.clamp(max=1.0).double()
+            rq_sum = torch.zeros(N_use, dtype=torch.float64, device=device)
+            if row_q.numel() > 0:
+                rq_sum.scatter_add_(0, row_q.long(), vb)
+            r_np = rq_sum.detach().cpu().numpy()
+            Z_sp = _det_coo_matmul_f64(row_q.long(), col_q.long(), vb, N_use, WV) if (K > 0 and row_q.numel() > 0) else torch.zeros((N_use, K), dtype=torch.float64, device=device)
+        aq = np.ones(N_use, dtype=np.float64)
+        nz_r = r_np > 0.0
+        if np.any(nz_r):
+            eps_q = 1.0 / float(G_v + 1)
+            rt_q = np.clip((1.0 - eps_q) * r_np[nz_r] + 0.5 * eps_q * float(G_v), 1e-9, float(G_v) * (1.0 - 1e-9))
+            aq[nz_r] = _invert_cloglog_1d(rt_q, beta)
+        L_qs = torch.as_tensor(np.maximum(aq, 1.0), dtype=torch.float32, device=device)
+        if K == 0 or N_use == 0:
+            return torch.empty((N_use, 0), dtype=torch.float32, device=device), L_qs
+        Ua_q, Vb_q = _lowrank_cloglog_factors(aq, beta)
+        Ua_qt = torch.as_tensor(Ua_q, dtype=torch.float64, device=device)
+        Vb_qt = torch.as_tensor(Vb_q, dtype=torch.float64, device=device)
+        cm_shift = (st["cm_w"].double() @ V.double())[None, :]
+        Z_q = (Z_sp - Ua_qt @ (Vb_qt.T @ WV) - cm_shift).float()
+        return Z_q, L_qs
     if _st_chk is not None and _st_chk.get("emb_mode") == "rate_log1p":
         st = _st_chk
         V = st["V"]

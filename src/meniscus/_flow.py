@@ -5,7 +5,7 @@ import math
 import torch
 
 from ._directmark import _all_depth_coordinates, _compile_frozen_query
-from ._matrix import RowBlockMatrix
+from ._matrix import RowBlockMatrix, release_memory
 from ._spectral import _csr_mm
 
 
@@ -75,6 +75,15 @@ def _gain_bank(mat, amp, *inputs):
     return tuple((gain, key) for key in ids)
 
 
+_TILE_ROWS = 16_384
+
+
+def _at_depth(d: torch.Tensor, scale, B_u: torch.Tensor, axes: torch.Tensor | None, offset: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """What a droplet of depth ``d`` shows if it is like the average one, and the coordinates that the gain of every gene depends on."""
+    H = _all_depth_coordinates(d, scale, len(B_u))
+    return offset + _linear_fixed(H, B_u), H if axes is None else _linear_fixed(H, axes)
+
+
 def fit_acquisition_flow(
     mat: RowBlockMatrix,
     phi_cell: torch.Tensor,
@@ -125,15 +134,17 @@ def fit_acquisition_flow(
     if not bool((n_t > 1.0).any().item()):
         return torch.empty((N, K), dtype=torch.float32, device=device), None
 
-    def _factors(nv: torch.Tensor):
-        d = (nv / F_all).clamp_min(1.0)
-        H = _all_depth_coordinates(d, scale, len(B_u))
-        h = _linear_fixed(H, axes) if axes is not None else H
-        return offset + _linear_fixed(H, B_u), h, d
-
-    ref, h_now, d_now = _factors(n_t)
-    other, h_past, d_past = _factors((n_t - 1.0).clamp_min(0.0))
-    now, past = _gain_bank(mat, amp, h_now, h_past)
+    d_now, d_past = (n_t / F_all).clamp_min(1.0), ((n_t - 1.0).clamp_min(0.0) / F_all).clamp_min(1.0)
+    at_depth = lambda d: _at_depth(d, scale, B_u, axes, offset)
+    tiled = device.type == "cuda" and N > _TILE_ROWS                           # what depends on depth alone is made again for every block, not held for all droplets
+    if tiled:
+        ref, other = (torch.cat([at_depth(d[a:a + _TILE_ROWS])[0] for a in range(0, N, _TILE_ROWS)]) for d in (d_now, d_past))
+        now = past = None
+        width = len(B_u) if axes is None else int(axes.shape[1])
+    else:
+        (ref, h_now), (other, h_past) = at_depth(d_now), at_depth(d_past)
+        now, past = _gain_bank(mat, amp, h_now, h_past)
+        width = int(h_now.shape[1])
 
     z_acc = torch.zeros((N, K), dtype=torch.float64, device=device)
     a_acc = torch.zeros((N, K), dtype=torch.float64, device=device)
@@ -141,12 +152,14 @@ def fit_acquisition_flow(
     mass_g = torch.zeros(G, dtype=torch.float64, device=device)
 
     slab_nnz = 4_000_000
-    step = max(1, (1 << 22) // max(int(h_now.shape[1]), 1))
+    step = max(1, min(1 << 19, (1 << 22) // max(width, 1)))
     for r0, r1, rl, cl, vl in mat.iter_blocks():
         m_nnz = int(vl.numel())
         if m_nnz == 0:
             continue
         nb = r1 - r0
+        if tiled:
+            h_now, h_past = at_depth(d_now[r0:r1])[1], at_depth(d_past[r0:r1])[1]
         counts_r = torch.bincount(rl.long(), minlength=nb)
         ptr_full = torch.zeros(nb + 1, dtype=torch.int64, device=device)
         ptr_full[1:] = torch.cumsum(counts_r, 0)
@@ -170,6 +183,7 @@ def fit_acquisition_flow(
                 for s0 in range(0, sn, step):
                     s1 = min(s0 + step, sn)
                     r_g = r0 + ra + rl_s[s0:s1]
+                    r_h = r_g - r0 if tiled else r_g
                     c_g = cl_s[s0:s1].long()
                     u = vl_s[s0:s1].double() * inv_g
                     Fg = F_all[r_g]
@@ -177,8 +191,8 @@ def fit_acquisition_flow(
                     dp = d_past[r_g]
                     rn = R / (Fg * dn)
                     rp = R / (Fg * dp)
-                    gn = _event_gain(now, amp, h_now, r_g, c_g) * (1.0 + R / dn) / R
-                    gp = _event_gain(past, amp, h_past, r_g, c_g) * (1.0 + R / dp) / R
+                    gn = _event_gain(now, amp, h_now, r_h, c_g) * (1.0 + R / dn) / R
+                    gp = _event_gain(past, amp, h_past, r_h, c_g) * (1.0 + R / dp) / R
                     val = gn * torch.log1p(u * rn)
                     raw_v[s0:s1] = val
                     diff_v[s0:s1] = val - gp * torch.log1p(u * rp)
@@ -210,6 +224,7 @@ def fit_acquisition_flow(
     var_noise = 0.5 * (var_noise + var_noise.T)
     w_t = n_t * (_clock(n_t, F_all, R) - _clock((n_t - 1.0).clamp_min(0.0), F_all, R)) * ok
 
+    release_memory(device)
     den_w = float(w_t.sum().item())
     if den_w <= 0.0:
         return z.float(), None
@@ -282,20 +297,25 @@ def project_acquisition_flow_frozen(
         if vl.numel() > 0:
             n_t[r0:r1].index_add_(0, rl.long(), vl.double())
     d = (n_t / F_all).clamp_min(1.0)
-    H = _all_depth_coordinates(d, scale, len(B_u))
-    h_now = _linear_fixed(H, axes) if axes is not None else H
-    ref = offset + _linear_fixed(H, B_u)
-    del H
-    now, = _gain_bank(mat, amp, h_now)
+    at_depth = lambda d: _at_depth(d, scale, B_u, axes, offset)
+    tiled = device.type == "cuda" and N > _TILE_ROWS
+    if tiled:
+        ref = torch.cat([at_depth(d[a:a + _TILE_ROWS])[0] for a in range(0, N, _TILE_ROWS)])
+        now, width = None, len(B_u) if axes is None else int(axes.shape[1])
+    else:
+        ref, h_now = at_depth(d)
+        (now,), width = _gain_bank(mat, amp, h_now), int(h_now.shape[1])
 
     z_acc = torch.zeros((N, K), dtype=torch.float64, device=device)
     slab_nnz = 4_000_000
-    step = max(1, (1 << 22) // max(int(h_now.shape[1]), 1))
+    step = max(1, min(1 << 19, (1 << 22) // max(width, 1)))
     for r0, r1, rl, cl, vl in mat.iter_blocks():
         m_nnz = int(vl.numel())
         if m_nnz == 0:
             continue
         nb = r1 - r0
+        if tiled:
+            h_now = at_depth(d[r0:r1])[1]
         counts_r = torch.bincount(rl.long(), minlength=nb)
         ptr_full = torch.zeros(nb + 1, dtype=torch.int64, device=device)
         ptr_full[1:] = torch.cumsum(counts_r, 0)
@@ -320,7 +340,7 @@ def project_acquisition_flow_frozen(
                     u = vl_s[s0:s1].double()
                     dn = d[r_g]
                     rn = R / (F_all[r_g] * dn)
-                    gn = _event_gain(now, amp, h_now, r_g, c_g) * (1.0 + R / dn) / R
+                    gn = _event_gain(now, amp, h_now, r_g - r0 if tiled else r_g, c_g) * (1.0 + R / dn) / R
                     raw_v[s0:s1] = gn * torch.log1p(u * rn)
                 ns = rb - ra
                 ptr_s = (ptr_full[ra : rb + 1] - p0).to(torch.int32)

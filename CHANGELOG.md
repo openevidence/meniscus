@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.23.0 (2026-12-31)
+
+### Added
+- `Meniscus.fit_embed()` and `meniscus.embed()`: the embedding alone, `(cells, components)` in float32, from a sparse or dense matrix, `AnnData`, a backed `.h5ad`, `.pbx`, or 10x files. It leaves out doublets and ambient RNA (20 s on 111,000 lupus PBMC on a GPU, where the whole v0.22.0 fit takes 155 s; 23 s for 30,000 simulated cells on eight processor threads).
+- `Meniscus.to_arrays()` and `Meniscus.from_arrays()`: a fitted model as plain arrays, which can be kept in `adata.uns`.
+
+### Changed
+- **No caps on cells, genes or cell types.** All droplets serve as the reference for doublets (40,000 before), more than 12 cell types judge the ambient RNA, more than 128 components are kept, and the null is drawn for every cell (15,000 before).
+- **Cell types are told apart by the noise that their molecules make.** The limit was wrong for two groups of very different size, so that a small cell type was joined with another one and its cells were called doublets. In a brain sample (SRR38212705, four seeds) wrongly called T cells fall from 7–16 to 6–8 of 35, and B cells from 5–8 to 2 of 16.
+- **The ambient step is rewritten.** Brain E18 without empty droplets is now cleaned (6% of off-target markers; 0% before), and hashed cord blood loses 88% instead of 63% of its mouse RNA.
+- **The embedding corrects sequencing depth by a law for genes that are on or off.** In this version, cells thinned to a third of their molecules are harder to spot with a quadratic probe (mean AUROC 0.529 to 0.505). Models saved by earlier versions keep the law they were fitted with.
+- **A component must stand out from chance by an amount that shrinks with the size of the data**, not by 8% at any size. On 111,000 lupus cells 91% instead of 88% of nearest neighbours have the same cell type. On/off (0/1) data and the first component keep the 8%.
+- **Memory:** GPU and host memory together fall from 15.2 to 12.1 GiB on average over six samples. 1.26 million cells, read from disk, take 16 minutes and 18.3 GiB.
+- **Many samples on processors:** 119,000 cells in eight samples take 41% less time on eight threads, and 32 samples 80 s instead of 392 s on 60.
+
+### Fixed
+- On/off data without structure showed components in all of 288 simulated matrices. Now 5 do, all with 98% of their entries filled.
+
+### Slower or weaker than v0.22.0
+- **Batch integration:** the mean scIB score falls from 0.727 to 0.711 on seven atlases of raw counts, and from 0.698 to 0.684 on all nine. Smart-seq2 muscle loses most (0.781 to 0.705). PCA of scaled data followed by Harmony scores 0.736 and 0.705, higher than either version.
+- **Ambient RNA:** with empty droplets, Brain E18 loses 8% of off-target markers instead of 33%, PBMC 5' 18% instead of 29%, and the 1k human-mouse mixture 79% instead of 84% of wrong-species counts. When 5% and 15% more soup are added to brain, 71% and 84% of it is found (131% and 105% before, which is too much), and 78% and 61% in heart (90% and 84% before).
+- **Doublets:** mean F1 on 15 datasets is 0.545 instead of 0.549, and 0.240 instead of 0.274 in one HMEC sample. In one sample of T cells and microglia (SRR32922138) 16 of 196 T cells are wrongly called doublets, where 8–10 were. Of 54,000 single cells in a simulated sample of six types 146 are called doublets instead of 95; of 90,000, nearly all of one type, 4 instead of 35.
+- **One large sample on processors:** 100,000 cells take 38% more time and 300,000 cells 19% more (10.1 GiB instead of 10.5), since the null has all cells. The command line needs 1.7 GiB instead of 1.1 to denoise 100,000 cells.
+- **GPU time:** a 69,000-gene mixture takes 60 s instead of 49 s, and 119,000 cells in eight samples 280 s instead of 255 s.
+
 ## v0.22.0 (2026-12-29)
 
 ### First-Principles Rare-Cell-Type Doublet Cure (`_doublet.py`, zero new constants)
