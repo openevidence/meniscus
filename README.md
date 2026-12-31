@@ -1,5 +1,7 @@
 # Meniscus
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 **One count-physics model that replaces four separate single-cell RNA-seq preprocessing tools, with zero tuning knobs.**
 
 https://github.com/user-attachments/assets/2ae559bc-5c40-446b-aaaa-2be35377599a
