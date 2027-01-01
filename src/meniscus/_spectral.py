@@ -1292,7 +1292,8 @@ def _sample_exact_nb_null_edges(
             back, low_h, sum_h = _total(part, len(slabs), device)
             return back - V_w @ low_h - mean_w[:, None] * sum_h
 
-        top = _fused_block_krylov_ata_svd(ata_drawn, G_n, min(2, G_n), device, gen, q_min=4, q_max=12, oversample=10, tol=2e-3)[0]
+        # Searched as widely as the data (``anscombe_nb_svd``): without structure thousands of singular values lie within one percent, and a narrower search ends below the largest.
+        top = _fused_block_krylov_ata_svd(ata_drawn, G_n, min(_FIRST_RANK, N - 1, G_n - 1) if min(N, G_n) > 2 else 1, device, gen, q_min=4, q_max=12, oversample=10, tol=2e-3, col_priority=w_ord.double())[0]
         kept = torch.where(alive, w_ord, torch.zeros_like(w_ord))
         c_max, energy = max(float(kept.max()), 1e-6), max(float((kept ** 2).sum()), 1e-12)
         s0_norm_max = max(s0_norm_max, float(top[0]) / (c_max * math.sqrt(N)))
@@ -1306,6 +1307,7 @@ def _sample_exact_nb_null_edges(
     return (s0_norm_max, s1_norm_max) if s0_norm_max > 0.0 else None
 
 
+_FIRST_RANK = 50                 # so many components are looked for at first, in the data and in what chance makes
 _FIRST_MARGIN = 1.08             # the first component stands out by so much from the largest that chance made in three draws: depth moves it, by up to 7 % in 112 matrices without structure
 _WIDTHS = 10.0                   # all others by so many widths of the law of chance: 6 was the most in the same matrices
 
@@ -1734,7 +1736,7 @@ def _binary_cloglog_svd(
                 mv_n = lambda V: (_cpu_spmm(Bn_w, V.double(), False) - Uan_t @ (Vbnw_t.T @ V.double()) - (cmnw_t @ V.double())[None, :]).float()
                 mvt_n = lambda U: (_cpu_spmm(Bn_w, U.double(), True) - Vbnw_t @ (Uan_t.T @ U.double()) - cmnw_t[:, None] * U.double().sum(dim=0, keepdim=True)).float()
             # As many trial vectors as for the data: with fewer, the largest values of noise, which lie close together, are found too small.
-            _, Sn, _ = _converged_power_svd(mv_n, mvt_n, G_n, min(min(50, rank_lim) + 14, max(2, min(n_null, G_n) - 1)), device, gen_t, min_iter=3, max_iter=6, tol=2e-3)
+            _, Sn, _ = _converged_power_svd(mv_n, mvt_n, G_n, min(min(_FIRST_RANK, rank_lim) + 14, max(2, min(n_null, G_n) - 1)), device, gen_t, min_iter=3, max_iter=6, tol=2e-3)
             e_n = max(float(act_n.sum()), 1.0)
             s0_n_max = max(s0_n_max, float(Sn[0].item()) / math.sqrt(float(n_null)))
             s1_v = float(Sn[1].item()) if Sn.numel() >= 2 else float(Sn[0].item())
@@ -1747,7 +1749,7 @@ def _binary_cloglog_svd(
             tau_null = s1_edge
 
     U_full = S_vals = V_full = None
-    k_try = min(K_fixed, rank_lim) if K_fixed is not None else min(50, rank_lim)
+    k_try = min(K_fixed, rank_lim) if K_fixed is not None else min(_FIRST_RANK, rank_lim)
     K_raw = k_try
     while True:
         r_sub = min(k_try + 14, max(2, min(N, G) - 1))
@@ -1951,7 +1953,7 @@ def anscombe_nb_svd(
             return out.float()
 
     U_full = S_vals = V_full = None
-    k_init = min(K_fixed, rank_lim) if K_fixed is not None else min(50, rank_lim)
+    k_init = min(K_fixed, rank_lim) if K_fixed is not None else min(_FIRST_RANK, rank_lim)
     K_raw = k_init
     if use_fused_krylov:
         def ata(V: torch.Tensor) -> torch.Tensor:
@@ -2320,11 +2322,10 @@ def project_anscombe_nb_frozen(
             r_np = rq_sum.detach().cpu().numpy()
             Z_sp = _det_coo_matmul_f64(row_q.long(), col_q.long(), vb, N_use, WV) if (K > 0 and row_q.numel() > 0) else torch.zeros((N_use, K), dtype=torch.float64, device=device)
         aq = np.ones(N_use, dtype=np.float64)
-        nz_r = r_np > 0.0
-        if np.any(nz_r):
+        if N_use > 0:
             eps_q = 1.0 / float(G_v + 1)
-            rt_q = np.clip((1.0 - eps_q) * r_np[nz_r] + 0.5 * eps_q * float(G_v), 1e-9, float(G_v) * (1.0 - 1e-9))
-            aq[nz_r] = _invert_cloglog_1d(rt_q, beta)
+            rt_q = np.clip((1.0 - eps_q) * r_np + 0.5 * eps_q * float(G_v), 1e-9, float(G_v) * (1.0 - 1e-9))
+            aq = _invert_cloglog_1d(rt_q, beta)                    # rows in which nothing is present, too, as in the fit
         L_qs = torch.as_tensor(np.maximum(aq, 1.0), dtype=torch.float32, device=device)
         if K == 0 or N_use == 0:
             return torch.empty((N_use, 0), dtype=torch.float32, device=device), L_qs

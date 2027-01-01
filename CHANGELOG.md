@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.24.0 (2026-12-31)
+
+### Added
+- `fit_embed()` also takes `batch_key=`, as `fit_transform()` does, and `denoise()` works after `fit_embed()`.
+- Counts in `adata.raw` are found in `AnnData` objects as they were in `.h5ad` files.
+- `benchmarks/reproduce_public.py` checks an installed copy on simulated data and needs no AnnData.
+
+### Fixed
+- **Heavy ambient RNA was missed.** Where 40% of all RNA was ambient, nothing was removed, because ambient RNA makes cell types look alike and they were taken for one. Now 99.8% is removed in three simulated samples of three cell types, and 88% of native RNA is kept.
+- **Empty droplets shared by several lanes.** Given empty droplets whose RNA does not fit a sample, cleaning nearly stopped (9% of ambient RNA removed in six simulated lanes, now 95%). They are now used only if they explain the cells better than the cells themselves do.
+- **Cells marked as empty droplets.** In simulated noise 27% of cells were marked, now none. Most RNA of the deeper droplets must now lie in droplets that each show they hold a cell. Four unfiltered 10x samples and some 40 other datasets give the same marks as before.
+- **Components in noise.** In 60,000 cells of noise with the depths of blood cells 2 components were found, now none. The largest component that chance makes was not searched far enough.
+- **A crash on unfiltered matrices** with many cell types and more than one thread ("Pivots given to lu_solve must all be greater or equal to 1").
+- Repeated GPU runs give no more warnings from `torch.use_deterministic_algorithms`.
+- A cell without a single detected gene in on/off data is placed by `transform()` where the fit put it.
+- `save("model.v1")` keeps its name and adds `.npz`. Missing batch names, one-dimensional arrays and negative counts are refused with a clear message.
+- `meniscus_estimated_ambient_fraction` includes molecules swapped between droplets, so it is no longer smaller than what is removed.
+- **Command line:** `--version` and `--help` no longer load PyTorch. Wrong options, missing files, unwritable outputs, `-o -` and `.gz` outputs are refused before any work, with exit status 2 and one line. `--denoise` and `--denoise-sparse` exclude each other.
+- **Threads:** in a container, no more threads are started than it may use, and small matrices use one. On a busy machine threads had waited for each other for minutes.
+
+### Changed
+- One strongly expressed gene no longer splits a cell type. Of two mouse brain samples, 60–83% of cells still carry *Ttr* after cleaning (58–95% before).
+- With empty droplets, Brain E18 loses 10% of off-target markers instead of 8%.
+
+### Slower or weaker than v0.23.0
+- **Ambient RNA:** the human-mouse 10k mixture loses 95.8% instead of 96.8% of wrong-species counts.
+- **Nearly pure samples:** earlier versions marked most cells of the main type as empty, and doublets of two types stood out against the rest. Now those cells are kept, and where one type is 96% of 100,000 simulated cells, F1 for such doublets falls from 1.00 to 0.36; where it is 85%, from 0.99 to 0.96.
+- **Doublets:** in human-mouse 10k the AUPRC falls from 0.984 to 0.968. Means over 15 datasets change by at most 0.001.
+- **Time:** ambient RNA is searched for from two starting points. On a GPU, Brain E18 takes 39 s instead of 26 s and 111,000 lupus cells 183 s instead of 140 s; on 60 threads, 32 samples take 105 s instead of 80 s. The embedding alone takes 20 s for the lupus cells as before, but 30 s instead of 25 s for 30,000 simulated cells on eight threads.
+
 ## v0.23.0 (2026-12-31)
 
 ### Added

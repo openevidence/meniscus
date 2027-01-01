@@ -3,7 +3,7 @@
 
 Usage:
     # Fast (<60 s) self-contained verification of all 5 null classes, invariances,
-    # and planted ambient/doublet/thinning recovery (zero downloads or extra deps):
+    # and planted ambient/doublet/thinning recovery (no downloads; needs the 'anndata' extra):
     python3 benchmarks/reproduce.py --quick
 
     # Full public open-data benchmark suite (downloads official 10x Genomics,
@@ -26,10 +26,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-import anndata as ad
-import h5py
 import numpy as np
 import scipy.sparse as sp
+
+try:
+    import anndata as ad
+    import h5py
+except ImportError as exc:
+    raise SystemExit(f"This script needs '{exc.name}': pip install 'meniscus-sc[anndata]'. benchmarks/reproduce_public.py --quick runs without it.")
 
 import meniscus
 from meniscus import Meniscus

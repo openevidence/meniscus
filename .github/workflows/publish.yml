@@ -24,9 +24,38 @@ jobs:
           name: python-package-distributions
           path: dist/
 
+  try:
+    name: Install and run the wheel
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: benchmarks
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+      - name: Install the wheel into a new environment
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --extra-index-url https://download.pytorch.org/whl/cpu torch "$(ls dist/*.whl)[anndata]"
+      - name: Run it, without the source tree
+        working-directory: benchmarks
+        run: |
+          "$RUNNER_TEMP/venv/bin/meniscus" --version
+          "$RUNNER_TEMP/venv/bin/python" -c "import meniscus, pathlib, sys; assert pathlib.Path(meniscus.__file__).is_relative_to(sys.prefix)"
+          "$RUNNER_TEMP/venv/bin/python" reproduce_public.py --quick --device cpu
+          "$RUNNER_TEMP/venv/bin/python" -c "import anndata, numpy as np, scipy.sparse as sp; anndata.AnnData(sp.csr_matrix(np.random.default_rng(0).poisson(1.0, (80, 60)).astype('f4'))).write_h5ad('in.h5ad')"
+          "$RUNNER_TEMP/venv/bin/meniscus" in.h5ad -o out.h5ad --device cpu
+          "$RUNNER_TEMP/venv/bin/python" -c "import anndata; assert 'meniscus_clean' in anndata.read_h5ad('out.h5ad').layers"
+
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, try]
     runs-on: ubuntu-latest
     environment:
       name: pypi

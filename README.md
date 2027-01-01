@@ -48,7 +48,7 @@ query = model.transform(new_adata)
 denoised = model.denoise(adata, batch_key="batch")
 
 # Only the embedding, without doublets and ambient RNA: much faster
-Z = Meniscus().fit_embed(adata, batch="batch")
+Z = Meniscus().fit_embed(adata, batch_key="batch")
 
 # Keep the fitted model inside the AnnData file
 adata.uns["meniscus_model"] = model.to_arrays()
@@ -74,12 +74,12 @@ The figure shows doublet detection, ambient RNA removal, the influence of sequen
   <img src="https://raw.githubusercontent.com/openevidence/meniscus/main/figures/fig_benchmarks.png" alt="Meniscus benchmark overview across doublets, ambient RNA removal, depth invariance, integration, and memory scaling" width="100%">
 </p>
 
-- **Doublet detection:** Across fifteen real datasets with known doublets, Meniscus averages 0.846 AUROC, 0.627 AUPRC and 0.545 F1 at its automatic threshold. Among cells known to be single it calls 0 doublets in Human–mouse 12k and 13 in Human–mouse 10k. A rerun with the same seed gives the same calls.
-- **Ambient RNA removal:** With empty droplets, Meniscus removes 18% to 30% of marker counts found in the wrong cell type in three tissues, and 79% to 95% of wrong-species counts in mixtures. In Brain E18, whose empty droplets hold little RNA, it removes only 8%. Results without empty droplets are similar, and more than 99% of native marker counts are kept.
+- **Doublet detection:** On ten datasets from one species with known doublets, Meniscus ranks doublets best of four tools (mean AUPRC 0.545; scDblFinder 0.490, Scrublet 0.386, DoubletFinder 0.361). With each tool's own threshold, scDblFinder does as well (mean F1 0.454, Meniscus 0.447). In four human–mouse mixtures scDblFinder ranks best (0.995 against 0.978), and the threshold of Meniscus is the most accurate (F1 0.913; next Scrublet, 0.855). A rerun with the same seed gives the same calls.
+- **Ambient RNA removal:** Meniscus is cautious and removes only what is very likely ambient. In four tissues it keeps more than 99% of native marker counts and removes 10% to 30% of those found in the wrong cell type. Other tools remove as much or more (SoupX 23% to 48%, decontX 60% to 62%, scAR 49% to 82%) and mostly keep less (down to 98%, 96% and 87%). In a human–mouse mixture it removes 96% of wrong-species counts, scAR 99%.
 - **Sequencing depth:** After cells are thinned to a third of their molecules, a linear probe cannot tell them from the others (mean AUROC 0.50, which is chance). A quadratic probe reaches 0.51 for cells in the fit and 0.53 for new ones.
 - **Batch integration:** On seven open atlases of raw counts, the mean scIB score is 0.711. PCA of scaled data followed by Harmony scores higher (0.736, and higher on all seven), and Scanpy PCA without batch correction lower (0.581 unscaled, 0.628 scaled). Meniscus gives this integration in the same pass that cleans the counts and calls doublets; where integration alone matters, Harmony is the stronger choice today.
-- **No false structure:** Simulated counts without cell types, ambient RNA or doublets lose no counts and give no doublets. Of 288 on/off matrices without structure, 5 show a component, all of them with 98% of entries filled.
-- **Speed and memory:** On one L40S GPU, 119,000 cells take 4.7 minutes. An atlas of 1.26 million lupus blood cells, read from disk, takes 16 minutes and 18.3 GiB of GPU and host memory together. On eight processor threads, 300,000 simulated cells take 37 minutes and 10.1 GiB.
+- **No false structure:** Simulated counts without cell types, ambient RNA or doublets lose no counts and give no doublets, and no component is found in noise with the depths of real blood cells, from 5,000 to 100,000 cells. Of 288 on/off matrices without structure, 5 show a component, all of them with 98% of entries filled.
+- **Speed and memory:** On one L40S GPU, 119,000 cells take 4.8 minutes. An atlas of 1.26 million lupus blood cells, read from disk, takes 16 minutes and 18.2 GiB of GPU and host memory together. On eight processor threads, 300,000 simulated cells take 36 minutes and 10.4 GiB.
 
 ## How It Works
 
@@ -89,6 +89,8 @@ Meniscus fits a single Negative Binomial count model directly to raw molecules i
 
 - **Raw counts work best:** Meniscus expects raw integer UMI counts. If you pass log-normalized, scaled, or binary matrices, Meniscus emits a warning and protects your data against false edits, though count-physics separation is weaker than on raw counts.
 - **Conservative ambient removal:** When a gene is broadly shared across all cell types, Meniscus preserves native counts rather than guessing, so `meniscus_ambient_fraction` reports the conservatively removed count share rather than total soup share.
+- **Nearly pure samples:** Where one cell type makes up more than about 95% of a sample, its cells resemble the ambient RNA. In simulations they were sometimes marked as empty droplets, and doublets of two cell types were often missed. Check `meniscus_is_empty` before you drop droplets.
+- **One gene in nearly every cell:** When a gene of a few cells makes up much of the ambient RNA, as *Ttr* does in some mouse brain samples, Meniscus can take it for RNA that every cell makes a little of, and leaves it in most cells.
 - **Deep full-length counts:** On Smart-seq2 muscle, Meniscus keeps components that no cell-type label explains, and its integration score there is well below that of Harmony.
 - **Continuous development:** Cells on the way between two cell types can look like doublets of both. In simulated paths without any doublet, 9% to 13% of cells were called. Check the calls along a trajectory before you drop them.
 - **Cells of equal depth:** Ambient RNA is told from native RNA by how counts grow with depth. Where all cells have nearly the same depth (a spread of 5% or less, as after downsampling), none is removed, even with empty droplets.

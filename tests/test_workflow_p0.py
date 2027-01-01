@@ -189,12 +189,12 @@ def test_empty_droplets_of_an_unfiltered_matrix_are_not_a_cell_type(soup):
 
 
 def test_shallow_cells_of_one_type_are_no_evidence_of_soup():
-    """One type with a wide spread of depths: many shallow cells look empty, and nothing is taken from any."""
+    """One type with a wide spread of depths: no cell is marked as empty, and nothing is taken from any."""
     rng = np.random.default_rng(187)
     p = rng.gamma(1.0, 1.0, 300)
     X = rng.poisson(rng.lognormal(np.log(1800.0), 0.7, 600)[:, None] * p / p.sum())
     out = _quiet(Meniscus(device="cpu").fit_transform, _adata(X))
-    assert out.obs["meniscus_is_empty"].sum() >= 10 and out.uns["meniscus"]["K_star"] == 0
+    assert not out.obs["meniscus_is_empty"].any() and out.uns["meniscus"]["K_star"] == 0
     assert (out.layers["meniscus_clean"] != sp.csr_matrix(X)).nnz == 0 and out.obs["meniscus_ambient_fraction"].max() == 0.0
 
 

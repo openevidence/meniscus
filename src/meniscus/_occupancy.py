@@ -258,8 +258,10 @@ def _estimate_range_occupancy(
         return np.ones(n, dtype=np.float64), -math.inf
 
     P = Y_t / tot_Y
-    # Pass 2: compute exact next-molecule coincidence J_g directly on device
-    J_t = torch.zeros(G, dtype=torch.float64, device=device)
+    # Pass 2: compute exact next-molecule coincidence J_g directly on device, for droplets of every other depth and for the rest (so that their order does not matter).  How far cells differ from
+    # one another is told to each half by the other: what a droplet shows of itself makes any law look better than it is.
+    half = torch.as_tensor(inv % 2, dtype=torch.long, device=device)
+    J_t, Y_h = (torch.zeros(2 * G, dtype=torch.float64, device=device) for _ in range(2))
     d_safe = d_t.clamp_min(1.0)
     for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
         if vl.numel() == 0:
@@ -267,8 +269,11 @@ def _estimate_range_occupancy(
         v64 = vl.double() * inv_scale
         c_idx = cl.long()
         w_e = v64 * (v64 - 1.0 + P[c_idx]).clamp_min(0.0) / d_safe[r0 - st + rl.long()]
-        J_t.index_add_(0, c_idx, w_e)
-    r_t = torch.where(Y_t > 0.0, J_t / Y_t.clamp_min(1.0), P)
+        there = c_idx + G * (1 - half[r0 - st + rl.long()])
+        J_t.index_add_(0, there, w_e)
+        Y_h.index_add_(0, there, v64)
+    J_t, Y_h = J_t.view(2, G), Y_h.view(2, G)
+    r_t = torch.where(Y_h > 0.0, J_t / Y_h.clamp_min(1.0), P)
     h_t = torch.where(P < 1.0, (r_t - P) / (1.0 - P).clamp_min(1e-30), torch.zeros_like(P)).clamp(0.0, 1.0 - 1e-9)
 
     he = 0.5 * h_t
@@ -277,15 +282,16 @@ def _estimate_range_occupancy(
         return np.ones(n, dtype=np.float64), -math.inf
     A_r = (1.0 - he) / torch.where(s, he, torch.ones_like(he))
 
-    hh = torch.zeros(len(unique), dtype=torch.float64, device=device)
-    rates, scale_s = A_r[s], P[s]
-    step = max(1, block // max(int(rates.numel()), 1))
+    hh = torch.zeros((2, len(unique)), dtype=torch.float64, device=device)
     du = torch.as_tensor(unique, dtype=torch.float64, device=device)
     ip = torch.as_tensor(inv, dtype=torch.long, device=device)
-    for u0 in range(0, len(du), step):
-        sl = slice(u0, u0 + step)
-        hh[sl] = (_log_rising(rates[None, :], du[sl, None], moments=True)[1] * scale_s[None, :]).sum(1)
-    base = hh[ip]
+    for k in range(2):
+        rates, scale_s = A_r[k, s[k]], P[s[k]]
+        step = max(1, block // max(int(rates.numel()), 1))
+        for u0 in range(0, len(du), step):
+            sl = slice(u0, u0 + step)
+            hh[k, sl] = (_log_rising(rates[None, :], du[sl, None], moments=True)[1] * scale_s[None, :]).sum(1)
+    base = hh[half, ip]
 
     # Pass 3: accumulate exact log-likelihood ratio ell_i directly on device in bounded nnz tiles
     y_acc = torch.zeros((n, 2), dtype=torch.float64, device=device)
@@ -299,19 +305,25 @@ def _estimate_range_occupancy(
             c_loc = cl[k0:k1].long()
             v64 = vl[k0:k1].double() * inv_scale
             t_v = d_safe[r_loc]
-            a_v = A_r[c_loc]
+            a_v = A_r[half[r_loc], c_loc]
             p0 = P[c_loc].clamp_min(1e-30)
             num = _log_rising(a_v * p0, v64)
             den, hbar = _log_rising(a_v, t_v, moments=True)
             q = torch.stack([num - (v64 / t_v) * den, (v64 / t_v) * hbar], dim=1)
-            q[~s[c_loc]] = 0.0
+            q[~s[half[r_loc], c_loc]] = 0.0
             y_acc.index_add_(0, r_loc, q)
 
     bias = (y_acc[:, 1] - base).clamp_min(-1.0 + 1e-12)
     ell = (y_acc[:, 0] - d_safe * torch.log1p(bias)).cpu().numpy()
     ell = np.where(d > 1.0, ell, 0.0)
     vote = _symmetric_molecular_vote(ell)
-    return _AsymDepth(d).fit(vote)
+    held, ev = _AsymDepth(d).fit(vote)
+    if ev > 0.0:                                                               # depths of one kind of droplet can fall into two groups, too, and shallow cells hold more of the soup: the deep ones must show that they are cells
+        order = np.argsort(ell)
+        rna = np.cumsum((held * d)[order])
+        seen = min(ev, float(ell[order[np.searchsorted(rna, 0.5 * rna[-1])]]) - math.log(n))          # half of their molecules lie in droplets each of which shows it, beyond what the best of n would by chance
+        held, ev = 1.0 - (1.0 - held) * (expit(seen) / expit(ev)), seen
+    return held, ev
 
 
 def estimate_sample_occupancy_blocks(

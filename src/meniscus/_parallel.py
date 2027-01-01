@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import multiprocessing as mp
 import multiprocessing.connection
 import os
@@ -15,42 +16,70 @@ import numpy as np
 import torch
 
 
-def _omp_thread_limit() -> int | None:
-    """Hard OpenMP process thread ceiling (``OMP_THREAD_LIMIT``), if set.
+def _thread_limit() -> int | None:
+    """The most threads that can run at once here, if that is fewer than the processors that torch sees: ``OMP_THREAD_LIMIT``, or the share of time that a container gets.
 
-    PyTorch's CPU ``torch.sparse.mm`` partitions rows across ``torch.get_num_threads()``;
-    setting a higher count than ``OMP_THREAD_LIMIT`` makes libgomp run fewer threads than
-    PyTorch expects and silently leaves unvisited output rows zeroed.
+    PyTorch's CPU ``torch.sparse.mm`` divides rows among ``torch.get_num_threads()``: with more than ``OMP_THREAD_LIMIT`` fewer run
+    than PyTorch expects, and rows of the output silently stay zero.  In a container that may use 7 of 8 processors, 8 threads
+    spend their time waiting for the one that is held back, many times what they work.
     """
-    raw = os.environ.get("OMP_THREAD_LIMIT")
-    if not raw:
-        return None
+    limits = []
+    raw = os.environ.get("OMP_THREAD_LIMIT", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        limits.append(int(raw))
+    share = _container_share()
+    if share is not None:
+        limits.append(max(1, int(share)))
+    return min(limits, default=None)
+
+
+def _first_line(path: str) -> str:
+    with open(path) as f:
+        return f.readline()
+
+
+@functools.lru_cache(maxsize=1)                                                # asked before every block of cells
+def _container_share() -> float | None:
+    """How many processors' time the control groups of this process allow (Linux; None: no limit)."""
+    shares = []
     try:
-        limit = int(raw.strip())
-    except ValueError:
+        with open("/proc/self/cgroup") as f:
+            groups = [line.rstrip("\n").split(":", 2) for line in f]
+    except OSError:
         return None
-    return limit if limit >= 1 else None
+    for _, kinds, path in groups:
+        root = "/sys/fs/cgroup" if not kinds else "/sys/fs/cgroup/cpu" if "cpu" in kinds.split(",") else None
+        while root is not None:                                                # a limit of any group above holds, too
+            try:
+                if kinds:
+                    quota, period = (_first_line(f"{root}{path}/cpu.cfs_{name}_us") for name in ("quota", "period"))
+                else:
+                    quota, period = _first_line(f"{root}{path}/cpu.max").split()
+                if quota.strip() not in ("max", "-1"):
+                    shares.append(int(quota) / int(period))
+            except (OSError, ValueError):
+                pass                                                           # this group sets none, or does not show here
+            if path in ("", "/"):
+                break
+            path = path.rsplit("/", 1)[0] or "/"
+    return min(shares, default=None)
 
 
 @contextlib.contextmanager
 def thread_budget(n_threads: int | None) -> Iterator[None]:
-    """Let torch use ``n_threads`` CPU threads (at least one, capped by ``OMP_THREAD_LIMIT``) inside, and restore afterwards."""
-    limit = _omp_thread_limit()
+    """Let torch use ``n_threads`` CPU threads (at least one, and no more than can run at once) inside, and restore afterwards."""
+    limit = _thread_limit()
     before = torch.get_num_threads()
-    if n_threads is None:
-        if limit is None or before <= limit:
-            yield
-            return
-        target = limit
-    else:
-        target = max(1, int(n_threads))
-        if limit is not None:
-            target = min(target, limit)
-    torch.set_num_threads(target)
+    target = before if n_threads is None else max(1, int(n_threads))
+    if limit is not None:
+        target = min(target, limit)
+    if target != before:
+        torch.set_num_threads(target)
     try:
         yield
-    finally:
-        torch.set_num_threads(before)
+    finally:                                                                   # also what is set inside
+        if torch.get_num_threads() != before:
+            torch.set_num_threads(before)
 
 
 def budgeted(blocks: Iterator, n_threads: int | None) -> Iterator:

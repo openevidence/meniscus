@@ -1,4 +1,4 @@
-"""Public Meniscus v0.8.4 estimator supporting AnnData (in-memory & backed), scipy.sparse, sample_key vs batch_key, and save/load."""
+"""The Meniscus estimator, for AnnData (in-memory & backed), scipy.sparse, sample_key vs batch_key, and save/load."""
 from __future__ import annotations
 
 import datetime
@@ -14,6 +14,7 @@ import numpy as np
 import scipy.sparse as sp
 import torch
 
+from . import __version__
 from ._matrix import CompactCSR, RowBlockMatrix, build_group_order, release_memory, validate_sparse_data
 from ._directmark import _compile_frozen_query, directmark_rate_svd, project_directmark_frozen
 from ._flow import fit_acquisition_flow, project_acquisition_flow_frozen
@@ -26,7 +27,7 @@ from ._spectral import (
     estimate_conditional_eb_dispersion_streamed,
 )
 from ._ambient import ENOUGH, decontaminate_ambient_spike_slab_streamed, empties_from_profile, sorted_droplets, summarise_empties
-from ._doublet import score_doublets_nb_pu, gpu_batched_knn, build_ivf_index
+from ._doublet import score_doublets_nb_pu, gpu_batched_knn, build_ivf_index, _row_median
 from ._occupancy import estimate_sample_occupancy_blocks
 from ._alignment import fast_kmeans_anchors, micro_states, batch_unique_safe_align, project_align_known_batches
 from ._denoising import _cuda_deterministic_scope, denoise_adaptive_manifold_eb, denoise_adaptive_manifold_eb_iter
@@ -75,12 +76,6 @@ def _is_anndata(obj: Any) -> bool:
     return hasattr(obj, "X") and hasattr(obj, "obs") and hasattr(obj, "var") and hasattr(obj, "obsm")
 
 
-def _useful_threads(data: Any, n_threads: int | None) -> int | None:
-    """One thread for less than 1,000 droplets: more would take longer to wait for each other than to work, many times so on a busy computer."""
-    shape = getattr(data, "shape", None)
-    return 1 if shape is not None and len(shape) and shape[0] < 1000 else n_threads
-
-
 def _is_h5ad_path(obj: Any) -> bool:
     return isinstance(obj, (str, os.PathLike)) and os.fspath(obj).lower().endswith(".h5ad")
 
@@ -103,7 +98,7 @@ def _is_scaled(X: Any) -> bool:
 def _coerce_input(data: Any, layer: str | None = None) -> tuple[Any, bool]:
     """Load ``.pbx`` (local path, HTTP(S) URL, or PbxReader), ``.h5ad`` path, or Cell Ranger folder or ``.h5`` path seamlessly.
 
-    An ``.h5ad`` file whose X is scaled is read with the counts of its ``raw`` instead, and with a warning."""
+    If X is scaled, in an ``.h5ad`` file or an AnnData in memory, the counts of its ``raw`` are taken instead, with a warning."""
     if is_pbx_source(data):
         try:
             return read_pbx(data, as_anndata=True), True
@@ -127,11 +122,14 @@ def _coerce_input(data: Any, layer: str | None = None) -> tuple[Any, bool]:
         return adata, True
     if is_10x_source(data):
         return read_10x(data), True
+    if layer is None and _is_anndata(data) and getattr(data, "raw", None) is not None and not getattr(data, "isbacked", False) and data.X is not None and _is_scaled(data.X):
+        _warn_scaled()
+        return data.raw.to_adata(), True
     return data, False
 
 
 def _warn_scaled() -> None:
-    warnings.warn("X of the .h5ad input has negative values (scaled expression): the counts in its raw.X are used instead.", UserWarning, stacklevel=5)
+    warnings.warn("X has negative values (scaled expression): the counts in raw.X are used instead, and the result is an AnnData of its own with the genes of raw.", UserWarning, stacklevel=5)
 
 
 def _open_large_h5ad(path: str, layer: str | None, sample_key: str | None) -> tuple[Any, CompactCSR, np.ndarray | None] | None:
@@ -166,7 +164,7 @@ def _open_large_h5ad(path: str, layer: str | None, sample_key: str | None) -> tu
         obs = read_elem(f["obs"])
         order = None
         if sample_key is not None and sample_key in obs.columns:
-            samples = _normalize_batch_idx(obs[sample_key].astype(str).to_numpy(), len(obs))
+            samples = _normalize_batch_idx(_labels(obs, sample_key, "sample_key"), len(obs))
             if samples.max() > 0:
                 order = build_group_order(samples, int(samples.max()) + 1)[0]
         counts = CompactCSR.from_h5_group(group, order)
@@ -506,9 +504,12 @@ def _maybe_recover_or_warn_counts(X_csr: sp.csr_matrix, *, warn: bool = True) ->
 
 def _to_clean_csr(X: Any, check_non_int: bool = False, *, recover_linear: bool = True) -> sp.csr_matrix:
     """Convert in-memory matrix to clean float32 CSR without redundant full copies when already clean."""
+    if (X if sp.issparse(X) else (X := np.asarray(X))).ndim != 2:
+        raise ValueError(f"The count matrix must have two dimensions, cells and genes; got shape {X.shape}.")
     if sp.issparse(X):
-        if sp.isspmatrix_csr(X) and X.dtype == np.float32 and X.has_canonical_format:
+        if X.format in ("coo", "csr", "csc", "bsr"):                           # before entries of one place are added up, which may hide a negative one
             validate_sparse_data(X.data)
+        if sp.isspmatrix_csr(X) and X.dtype == np.float32 and X.has_canonical_format:
             X_out = X
             if X_out.nnz > 0 and float(X_out.data.min()) == 0.0:
                 X_out = X_out.copy()
@@ -519,9 +520,9 @@ def _to_clean_csr(X: Any, check_non_int: bool = False, *, recover_linear: bool =
         X_csr = X.tocsr().astype(np.float32, copy=True)
         X_csr.sum_duplicates()
     else:
-        arr, tiles = np.asarray(X), []
-        for a in range(0, max(len(arr), 1) if arr.ndim == 2 else 1, 8192):                 # tile by tile: no second dense copy
-            tile = np.asarray(arr[a:a + 8192] if arr.ndim == 2 else arr, dtype=np.float32)
+        tiles = []
+        for a in range(0, max(len(X), 1), 8192):                               # tile by tile: no second dense copy
+            tile = np.asarray(X[a:a + 8192], dtype=np.float32)
             validate_sparse_data(tile)
             tiles.append(sp.csr_matrix(tile))
         X_csr = tiles[0] if len(tiles) == 1 else sp.vstack(tiles, format="csr")
@@ -649,6 +650,16 @@ def _extract_real_1d_obs(col: Any, n_obs: int) -> np.ndarray | None:
     return vals if bool(np.all(np.isfinite(vals))) else None
 
 
+def _labels(obs: Any, key: str, name: str) -> np.ndarray:
+    """The labels in a column of ``obs`` as text; every cell must have one."""
+    if key not in obs.columns:
+        raise KeyError(f"{name} '{key}' not found in adata.obs")
+    missing = int(obs[key].isna().sum())
+    if missing:
+        raise ValueError(f"{name} '{key}': {missing} of {len(obs)} cells have no label (NaN or None); give them one, or leave them out.")
+    return obs[key].astype(str).to_numpy()
+
+
 def _normalize_batch_idx(batch_idx: Any, n_obs: int, return_map: bool = False):
     """Validate and canonically remap discrete labels to contiguous 0..K-1 int64 codes."""
     if batch_idx is None:
@@ -665,6 +676,8 @@ def _normalize_batch_idx(batch_idx: Any, n_obs: int, return_map: bool = False):
         uniq, inv = np.unique(arr, return_inverse=True)
         lmap = {int(u): i for i, u in enumerate(uniq)}
         return (inv.astype(np.int64), lmap) if return_map else inv.astype(np.int64)
+    if arr.dtype == object and any(v is None or type(v).__name__ == "NAType" or (isinstance(v, float) and v != v) for v in arr):
+        raise ValueError("Some cells have no label (NaN or None); give them one, or leave them out.")
     uniq, inv = np.unique(arr.astype(str), return_inverse=True)
     lmap = {str(u): i for i, u in enumerate(uniq)}
     return (inv.astype(np.int64), lmap) if return_map else inv.astype(np.int64)
@@ -1072,7 +1085,9 @@ class Meniscus:
         empty_adata: Any | None = None,
         materialize_clean: bool = False,
     ) -> "Meniscus":
-        """Fit Meniscus on an AnnData, sparse/dense matrix, ``.pbx`` path/URL, or ``.h5ad`` path and return ``self``."""
+        """Fit Meniscus on an AnnData, sparse/dense matrix, ``.pbx`` path/URL, or ``.h5ad`` path and return ``self``.
+
+        As ``fit_transform`` does, it writes its results into the AnnData that it is given; pass ``adata.copy()`` to keep that as it is."""
         self.fit_transform(
             data, batch_key=batch_key, sample_key=sample_key, batch_idx=batch_idx, sample_idx=sample_idx,
             layer=layer, empty_profile=empty_profile, empty_adata=empty_adata, copy=False, materialize_clean=materialize_clean,
@@ -1136,6 +1151,7 @@ class Meniscus:
         sample_key: Any | None = None,
         layer: str | None = None,
         copy: bool = True,
+        batch_key: Any | None = None,
     ) -> np.ndarray:
         """Fit the embedding alone, and return it: float32 [cells, ``K_star_``], with no column if the cells have no structure.
 
@@ -1151,13 +1167,19 @@ class Meniscus:
             Batches to align, and capture channels (None: the batches): a column of ``obs``, or one label for each cell.
         copy:
             If False, an AnnData also gets ``obsm['X_meniscus']``, ``obs['meniscus_occupancy']`` and ``obs['meniscus_is_empty']``.
+        batch_key:
+            The same as ``batch``, by the name that it has in ``fit_transform``.
         """
+        if batch_key is not None:
+            if batch is not None:
+                raise TypeError("fit_embed() takes batch or batch_key, not both.")
+            batch = batch_key
         keys = {}
         for name, labels in (("batch", batch), ("sample", sample_key)):
             if isinstance(labels, str) and (sp.issparse(data) or isinstance(data, np.ndarray)):
                 raise TypeError(f"{labels!r} names a column of obs, which a matrix has not: pass one label for each cell.")
             keys[f"{name}_key" if isinstance(labels, str) else f"{name}_idx"] = labels
-        with thread_budget(_useful_threads(data, self.n_threads)), _cuda_deterministic_scope(self.device):
+        with thread_budget(self.n_threads), _cuda_deterministic_scope(self.device):
             Z, occupancy, is_empty = self._fit_transform_impl(data, layer=layer, materialize_clean=False, embed_only=True, **keys)
         if not copy and _is_anndata(data):
             data.obsm["X_meniscus"], data.obs["meniscus_occupancy"], data.obs["meniscus_is_empty"] = Z, occupancy, is_empty
@@ -1210,20 +1232,12 @@ class Meniscus:
                 N_full, G_full = X_src.shape
 
             if batch_idx is None and batch_key is not None:
-                if batch_key not in adata.obs.columns:
-                    raise KeyError(f"batch_key '{batch_key}' not found in adata.obs")
-                batch_idx_np, batch_lmap = _normalize_batch_idx(
-                    adata.obs[batch_key].astype(str).to_numpy(), N_full, return_map=True
-                )
+                batch_idx_np, batch_lmap = _normalize_batch_idx(_labels(adata.obs, batch_key, "batch_key"), N_full, return_map=True)
             else:
                 batch_idx_np, batch_lmap = _normalize_batch_idx(batch_idx, N_full, return_map=True)
 
             if sample_idx is None and sample_key is not None:
-                if sample_key not in adata.obs.columns:
-                    raise KeyError(f"sample_key '{sample_key}' not found in adata.obs")
-                sample_idx_np, sample_lmap = _normalize_batch_idx(
-                    adata.obs[sample_key].astype(str).to_numpy(), N_full, return_map=True
-                )
+                sample_idx_np, sample_lmap = _normalize_batch_idx(_labels(adata.obs, sample_key, "sample_key"), N_full, return_map=True)
             elif sample_idx is not None:
                 sample_idx_np, sample_lmap = _normalize_batch_idx(sample_idx, N_full, return_map=True)
             else:
@@ -1305,7 +1319,8 @@ class Meniscus:
             raise ValueError("Input count matrix contains only zeros.")
         active_idx = np.flatnonzero(active_genes).astype(np.int64)
         G_act = int(active_idx.size)
-
+        if N_full * G_act < 250_000:                                           # threads would gain little, and on a busy computer take many times longer, waiting for each other
+            torch.set_num_threads(1)                                           # ``thread_budget`` restores them
         B = int(batch_idx_np.max()) + 1
         S = int(sample_idx_np.max()) + 1
         empties: np.ndarray | list[np.ndarray | None] | None = None
@@ -1377,7 +1392,7 @@ class Meniscus:
         phi_cell = phi_s[s_idx]
 
         def _run_spectral(phi_c, th_in, *, compute_null, K_fixed):
-            if N_full < 2 or G_act < 2:
+            if np.count_nonzero(cell_totals > 0) < 2 or G_act < 2:             # one cell alone has no structure
                 L_triv = torch.zeros(N_full, dtype=torch.float32, device=device)
                 for _r0, _r1, _rl, _cl, _vl in mat.iter_blocks():
                     if _rl.numel() > 0:
@@ -2155,7 +2170,7 @@ class Meniscus:
                 Z_q[u_idx_t] = Z_qu + Z_shift
                 ood_st = getattr(self, "_ood_ref_state_", None)
                 if ood_st is not None and "d_raw_ref_local" in ood_st:
-                    loc_r = torch.median(ood_st["d_raw_ref_local"][nbr_raw], dim=1).values.clamp(min=1e-6)
+                    loc_r = _row_median(ood_st["d_raw_ref_local"][nbr_raw]).clamp(min=1e-6)
                     ood_t[u_idx_t] = d_qu.mean(dim=1) / loc_r
                 else:
                     ood_t[u_idx_t] = d_qu.mean(dim=1)
@@ -2170,7 +2185,7 @@ class Meniscus:
                 )
                 ood_st = getattr(self, "_ood_ref_state_", None)
                 if ood_st is not None and "d_ref_local" in ood_st:
-                    loc_o = torch.median(ood_st["d_ref_local"][nbr_o], dim=1).values.clamp(min=1e-6)
+                    loc_o = _row_median(ood_st["d_ref_local"][nbr_o]).clamp(min=1e-6)
                     ood_t[o_idx_t] = d_qo.mean(dim=1) / loc_o
                 else:
                     ood_t[o_idx_t] = d_qo.mean(dim=1)
@@ -2186,7 +2201,7 @@ class Meniscus:
             ood_st = getattr(self, "_ood_ref_state_", None)
             loc_key = "d_raw_ref_local" if use_raw_sp else "d_ref_local"
             if ood_st is not None and loc_key in ood_st:
-                loc_q = torch.median(ood_st[loc_key][nbr_q], dim=1).values.clamp(min=1e-6)
+                loc_q = _row_median(ood_st[loc_key][nbr_q]).clamp(min=1e-6)
                 ood_t = d_q.mean(dim=1) / loc_q
             else:
                 ood_t = d_q.mean(dim=1)
@@ -2263,7 +2278,6 @@ class Meniscus:
         csr_fp: list | None = None
         if _is_anndata(data):
             X_in = data.layers[layer] if layer is not None else data.X
-            is_backed_in = bool(getattr(data, "isbacked", False)) or _is_backed_matrix(X_in)
             X_csr = _backed_to_clean_csr(X_in) if _is_backed_matrix(X_in) else _to_clean_csr(X_in)
             zm = data.obsm["X_meniscus"] if ("X_meniscus" in data.obsm and not from_pbx) else None
             zm_ok = zm is not None and (
@@ -2274,23 +2288,18 @@ class Meniscus:
                 Z_use = Z
             elif zm_ok:
                 Z_use = zm
-            elif (is_backed_in or from_path) and (
-                getattr(self, "_fit_csr_fp_", None) is not None
-                or getattr(self, "_fit_clean_fp_", None) is not None
-            ):
+            else:                                                              # the cells of the fit, in their order, are known by their counts
                 csr_fp = _csr_row_fingerprint(X_csr)
                 fit_fp = getattr(self, "_fit_csr_fp_", None)
                 fit_clean_fp = getattr(self, "_fit_clean_fp_", None)
                 if (fit_fp is not None and csr_fp == fit_fp) or (fit_clean_fp is not None and csr_fp == fit_clean_fp):
                     Z_use = self.Z_ref_.detach().cpu().numpy()
                 else:
-                    raise KeyError("X_meniscus")
-            else:
-                raise KeyError("X_meniscus")
+                    raise KeyError("obsm['X_meniscus'] is missing, and these are not the counts that the model was fitted on, in the same order: pass Z, or an AnnData that fit_transform or transform returned.")
             if use_sample:
-                raw_b = data.obs[sample_key].astype(str).to_numpy() if (sample_idx is None and sample_key is not None) else sample_idx
+                raw_b = _labels(data.obs, sample_key, "sample_key") if (sample_idx is None and sample_key is not None) else sample_idx
             else:
-                raw_b = data.obs[batch_key].astype(str).to_numpy() if (batch_idx is None and batch_key is not None) else batch_idx
+                raw_b = _labels(data.obs, batch_key, "batch_key") if (batch_idx is None and batch_key is not None) else batch_idx
         else:
             X_csr = _backed_to_clean_csr(data) if _is_backed_matrix(data) else _to_clean_csr(data)
             Z_use = self.Z_ref_.detach().cpu().numpy() if Z is None else Z
@@ -2540,7 +2549,7 @@ class Meniscus:
         arrays = self.to_arrays()
         out_path = pathlib.Path(path)
         if out_path.suffix != ".npz":
-            out_path = out_path.with_suffix(".npz")
+            out_path = out_path.with_name(out_path.name + ".npz")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         np.savez(out_path, **arrays)
         return out_path
@@ -2559,7 +2568,7 @@ class Meniscus:
             return [[k, int(v), isinstance(k, int)] for k, v in m.items()]
 
         meta = {
-            "version": "0.8.4",
+            "version": __version__,
             "emb_mode": str(self.spec_state_.get("emb_mode", "asinh_pearson")),
             "seed": int(self.seed),
             "n_vars_full": int(self.n_vars_full_),
@@ -2641,8 +2650,9 @@ class Meniscus:
     def load(cls, path: str | pathlib.Path, device: str | torch.device = "auto") -> "Meniscus":
         """Load a saved Meniscus reference model onto any CPU or CUDA device (zero pickle)."""
         in_path = pathlib.Path(path)
-        if not in_path.exists() and in_path.with_suffix(".npz").exists():
-            in_path = in_path.with_suffix(".npz")
+        if not in_path.exists():
+            named = (in_path.with_name(in_path.name + ".npz"), in_path.with_suffix(".npz"))          # as ``save`` names it, and as it did before 0.24
+            in_path = next((p for p in named if p.exists()), in_path)
         with np.load(in_path, allow_pickle=False) as data:
             return cls.from_arrays(data, device=device)
 
