@@ -151,64 +151,110 @@ class _AsymDepth:
         self.base = u
         self.p0 = self._penalty(a, b)
 
-    def fit(self, vote: np.ndarray) -> tuple[np.ndarray, float]:
+    def _em(self, q: np.ndarray, vote: np.ndarray) -> tuple[float, np.ndarray]:
+        """Fit from the start ``q``: gain over one group of droplets, and the share of each droplet that lies in the deep group."""
         n = self.n
+        eps_f = np.finfo(float).eps
+        tol_q = math.sqrt(np.finfo(np.float32).eps)
+        tau = 0.5
+        prev = -math.inf
+        for _ in range(128):
+            par, (v, w) = self._update(q, tau)
+            _, _, a, b, p0, p1 = par
+            dp = self._penalty(a, b) - self.p0
+            l0 = (v - self.base)[self.ix] - vote + (math.log(p0) if p0 > 0.0 else -math.inf)
+            l1 = (w - self.base)[self.ix] + (math.log(p1) if p1 > 0.0 else -math.inf)
+            gain = float(np.sum(np.logaddexp(l0, l1))) + dp
+            out = expit(l1 - l0)
+            res = max(float(np.max(np.abs(q - out))), abs(b / (a + b) - tau))
+            imp = gain - prev
+            eps = math.sqrt(eps_f) * (1.0 + n + abs(gain))
+            if not (np.isfinite(out).all() and math.isfinite(gain)):
+                break
+            if imp < -eps:
+                break
+            if res <= tol_q and imp <= eps:
+                prev, q = gain, out
+                break
+            if imp == 0.0 and prev == gain:
+                break
+            prev, q = gain, out
+            tau = b / (a + b)
+        return prev, q
+
+    def fit(self, vote: np.ndarray) -> tuple[np.ndarray, float]:
+        """Share of each droplet that lies in the deep group, and the log-evidence that there are two groups.
+
+        Whether there are two is read from the depths alone. The RNA of the soup is itself a little uneven, and over 100,000
+        droplets without a cell votes that are each near zero add up to more than any split of their depths can earn. Which
+        group a droplet is in is then told by its depth and its own vote together, so that a shallow cell stays a cell.
+        """
+        n = self.n
+        together = np.ones(n, dtype=np.float64)
         if len(self.d) <= 1:
-            return np.ones(n, dtype=np.float64), -math.inf
+            return together, -math.inf
         x = self.u[self.ix]
-        alts = [(0.0, np.ones(n, dtype=np.float64))]
-        starts = [np.full(n, 0.5, dtype=np.float64)]
         c = np.cumsum(self.mass)[:-1]
         S = np.cumsum(self.mass * (self.u - float(np.mean(x))))[:-1]
         k = int(np.argmax(S * S / (c * (n - c))))
-        starts.append((x > self.u[k]).astype(np.float64))
-        eps_f = np.finfo(float).eps
-        tol_q = math.sqrt(np.finfo(np.float32).eps)
-        for q_init in starts:
-            q = q_init
-            tau = 0.5
-            prev = -math.inf
-            for _ in range(128):
-                par, (v, w) = self._update(q, tau)
-                _, _, a, b, p0, p1 = par
-                dp = self._penalty(a, b) - self.p0
-                l0 = (v - self.base)[self.ix] - vote + (math.log(p0) if p0 > 0.0 else -math.inf)
-                l1 = (w - self.base)[self.ix] + (math.log(p1) if p1 > 0.0 else -math.inf)
-                gain = float(np.sum(np.logaddexp(l0, l1))) + dp
-                out = expit(l1 - l0)
-                res = max(float(np.max(np.abs(q - out))), abs(b / (a + b) - tau))
-                imp = gain - prev
-                eps = math.sqrt(eps_f) * (1.0 + n + abs(gain))
-                if not (np.isfinite(out).all() and math.isfinite(gain)):
-                    break
-                if imp < -eps:
-                    break
-                if res <= tol_q and imp <= eps:
-                    prev, q = gain, out
-                    break
-                if imp == 0.0 and prev == gain:
-                    break
-                prev, q = gain, out
-                tau = b / (a + b)
-            alts.append((prev, q))
-        best_gain, best_q = max(alts, key=lambda r: r[0])
-        ev = best_gain - math.log(max(n, 2))
-        mix = expit(-ev) + expit(ev) * best_q
+        gain, q = self._em((x > self.u[k]).astype(np.float64), np.zeros(n, dtype=np.float64))
+        if gain > 0.0:
+            q = self._em(q, vote)[1]
+        else:
+            gain, q = 0.0, together
+        ev = gain - math.log(max(n, 2))
+        mix = expit(-ev) + expit(ev) * q
         return mix.astype(np.float64), float(ev)
 
 
-def _estimate_range_occupancy(
+def _molecules(mat: RowBlockMatrix, st: int, en: int, place: torch.Tensor | None):
+    """(row, gene, count) of the rows [st, en) in blocks; with ``place``, of those rows alone that have one, which is then their number."""
+    for r0, _, rl, cl, vl in mat.iter_row_range(st, en):
+        row = rl.long() + (r0 - st)
+        if place is not None:
+            row = place[row]
+            kept = row >= 0
+            row, cl, vl = row[kept], cl[kept], vl[kept]
+        if vl.numel() > 0:
+            yield row, cl, vl
+
+
+def _estimate_range_occupancy(mat: RowBlockMatrix, st: int, en: int, G: int) -> tuple[np.ndarray, float]:
+    """Occupancy of the droplets in rows [st, en), one sample, and the evidence that some of them are empty.
+
+    Most barcodes of an unfiltered matrix hold a stray molecule or two, and the soup in droplets without a cell lies far above
+    those, so there are more than two groups of depths. The droplets that are kept are therefore split again, each time by what
+    is predictable among them alone, until all of them are kept. A droplet is as likely to hold a cell as its least likely split says.
+    """
+    held, evidence = _split_droplets(mat, st, en, G)
+    kept, more = np.flatnonzero(held >= 0.5), evidence
+    left = en - st
+    while more > 0.0 and len(kept) < left:
+        left = len(kept)
+        again, more = _split_droplets(mat, st, en, G, kept)
+        held[kept] = np.minimum(held[kept], again)
+        kept = kept[held[kept] >= 0.5]
+    return held, evidence
+
+
+def _split_droplets(
     mat: RowBlockMatrix,
     st: int,
     en: int,
     G: int,
+    rows: np.ndarray | None = None,
     block: int = 1 << 20,
 ) -> tuple[np.ndarray, float]:
-    """Streamed GPU/CPU per-sample occupancy directly over RowBlockMatrix rows [st, en)."""
-    n = en - st
+    """One split of the droplets in rows [st, en), or of ``rows`` of them, streamed over the matrix on its device."""
+    n = en - st if rows is None else len(rows)
     device = mat.device
     if n < 30 or G < 2:
         return np.ones(n, dtype=np.float64), -math.inf
+
+    place = None
+    if rows is not None:
+        place = torch.full((en - st,), -1, dtype=torch.long, device=device)
+        place[torch.as_tensor(rows, dtype=torch.long, device=device)] = torch.arange(n, device=device)
 
     # Pass 1: verify non-negative molecule counts (integer or near-integer fractional EM / UMI-collision counts),
     # compute exact count GCD (PCR-scale invariance), row totals d, and gene totals Y
@@ -219,9 +265,7 @@ def _estimate_range_occupancy(
     n_gt1 = 0
     n_nnz = 0
     g_gcd = 0
-    for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
-        if vl.numel() == 0:
-            continue
+    for row, cl, vl in _molecules(mat, st, en, place):
         n_nnz += int(vl.numel())
         if not bool(torch.isfinite(vl).all().item()) or float(vl.min().item()) < 0.0:
             return np.ones(n, dtype=np.float64), -math.inf
@@ -237,7 +281,7 @@ def _estimate_range_occupancy(
                 g_cur = int(np.gcd.reduce(pos))
                 g_gcd = g_cur if g_gcd == 0 else math.gcd(g_gcd, g_cur)
         v64 = vl.double()
-        d_t[r0 - st : r1 - st].index_add_(0, rl.long(), v64)
+        d_t.index_add_(0, row, v64)
         Y_t.index_add_(0, cl.long(), v64)
 
     if n_nnz == 0 or n_gt1 == 0:
@@ -263,13 +307,11 @@ def _estimate_range_occupancy(
     half = torch.as_tensor(inv % 2, dtype=torch.long, device=device)
     J_t, Y_h = (torch.zeros(2 * G, dtype=torch.float64, device=device) for _ in range(2))
     d_safe = d_t.clamp_min(1.0)
-    for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
-        if vl.numel() == 0:
-            continue
+    for row, cl, vl in _molecules(mat, st, en, place):
         v64 = vl.double() * inv_scale
         c_idx = cl.long()
-        w_e = v64 * (v64 - 1.0 + P[c_idx]).clamp_min(0.0) / d_safe[r0 - st + rl.long()]
-        there = c_idx + G * (1 - half[r0 - st + rl.long()])
+        w_e = v64 * (v64 - 1.0 + P[c_idx]).clamp_min(0.0) / d_safe[row]
+        there = c_idx + G * (1 - half[row])
         J_t.index_add_(0, there, w_e)
         Y_h.index_add_(0, there, v64)
     J_t, Y_h = J_t.view(2, G), Y_h.view(2, G)
@@ -295,13 +337,11 @@ def _estimate_range_occupancy(
 
     # Pass 3: accumulate exact log-likelihood ratio ell_i directly on device in bounded nnz tiles
     y_acc = torch.zeros((n, 2), dtype=torch.float64, device=device)
-    for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
+    for row, cl, vl in _molecules(mat, st, en, place):
         m_nnz = int(vl.numel())
-        if m_nnz == 0:
-            continue
         for k0 in range(0, m_nnz, block):
             k1 = min(k0 + block, m_nnz)
-            r_loc = (r0 - st) + rl[k0:k1].long()
+            r_loc = row[k0:k1]
             c_loc = cl[k0:k1].long()
             v64 = vl[k0:k1].double() * inv_scale
             t_v = d_safe[r_loc]
@@ -318,10 +358,16 @@ def _estimate_range_occupancy(
     ell = np.where(d > 1.0, ell, 0.0)
     vote = _symmetric_molecular_vote(ell)
     held, ev = _AsymDepth(d).fit(vote)
-    if ev > 0.0:                                                               # depths of one kind of droplet can fall into two groups, too, and shallow cells hold more of the soup: the deep ones must show that they are cells
+    if ev > 0.0:
+        # The depths of cells alone can fall into two groups, too, and shallow cells hold more of the soup. So half of the molecules of the deep group
+        # must lie in droplets each of which shows that it holds a cell, beyond what the best of n would by chance; and half of the other droplets must not.
         order = np.argsort(ell)
-        rna = np.cumsum((held * d)[order])
-        seen = min(ev, float(ell[order[np.searchsorted(rna, 0.5 * rna[-1])]]) - math.log(n))          # half of their molecules lie in droplets each of which shows it, beyond what the best of n would by chance
+
+        def median(mass):
+            cdf = np.cumsum(mass[order])
+            return float(ell[order[np.searchsorted(cdf, 0.5 * cdf[-1])]])
+
+        seen = min(ev, median(held * d) - math.log(n), math.log(n) - median(np.maximum(1.0 - held, 0.0)))
         held, ev = 1.0 - (1.0 - held) * (expit(seen) / expit(ev)), seen
     return held, ev
 

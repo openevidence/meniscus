@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.24.1 (2027-01-01)
+
+### Fixed
+- **Empty droplets in unfiltered matrices.** v0.24.0 split the droplets of a sample once, which told barcodes with a stray molecule from all others, and kept 76,000 to 94,000 barcodes as cells. The droplets that are kept are now split again until all of them stay. In five unfiltered 10x samples, 93% to 99% of the barcodes that are kept are cells by Cell Ranger's call (1% to 13% before), and 95% to 100% of its cells are kept.
+- **Time and memory on unfiltered matrices.** `heart_1k_v3`, with 329,000 barcodes, takes 1.6 minutes on 16 threads instead of 64, and 4.8 GiB instead of 24.4.
+- **The embedding was fitted on empty droplets, too.** With 6,000 empty droplets beside 1,222 blood cells, 89% instead of 84% of nearest neighbours have the same cell type, as many as without them. Cell types were told from marker genes.
+- **Doublets in unfiltered matrices.** Each empty droplet counted as a small part of a cell, and together they outweighed the cells. In `heart_1k_v3` no doublet was called, where 67 to 80 are called among its filtered cells. Doublets are now scored among the cells alone, and 66 to 108 are called.
+- **Samples with cells of two depths,** such as two batches, could lose the shallow ones as empty droplets. In 128 simulated samples the worst loss is 1.5% of the cells (23.8% before).
+- **New cells** are compared by `transform()` with the cells of the fitted data, no longer with its empty droplets, and batches are aligned by the cells alone.
+
+### Weaker than v0.24.0
+- **Recall:** up to 5.3% of the cells in the unfiltered samples are marked as empty, most of them with few molecules. Check `meniscus_is_empty` if small cells matter to you.
+- **Very shallow cells:** where half the cells of a cord blood sample were thinned to about 100 molecules, 45% of all cells are marked as empty (none before). Of 40 datasets thinned in this way, 17 lost more than a tenth of their cells before, and 18 do now.
+
+### Known limits
+- Soup in a human-mouse mixture can look like cells: of 40,000 empty droplets beside 11,165 cells, 763 are kept, as before.
+- In simulated paths between two cell types, 13% to 15% of the cells are marked as empty, as before.
+- With several batches, `transform()` does not place the cells of the fitted data exactly where the fit put them. In a simulated sample of two batches they are off by at most 0.04% of the largest coordinate, with or without empty droplets (0.3% with them before). With one batch there is no difference.
+
+Data in which no droplet is marked as empty give the same results as in v0.24.0.
+
 ## v0.24.0 (2026-12-31)
 
 ### Added

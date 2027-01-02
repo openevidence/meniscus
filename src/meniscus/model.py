@@ -1506,14 +1506,42 @@ class Meniscus:
             self.align_state_ = None
         else:
             # 4. Per-capture-channel PU Doublet Detection on frozen asinh-NB-Pearson basis (in-support BLS MPE)
-            dbl = no_doublets() if embed_only else score_doublets_nb_pu(mat, phi_s, spec_raw, sample_starts, S, G_act, seed=self.seed, occupancy=occ_t)
+            if embed_only:
+                dbl = no_doublets()
+            elif mat_occ is None:
+                dbl = score_doublets_nb_pu(mat, phi_s, spec_raw, sample_starts, S, G_act, seed=self.seed, occupancy=occ_t)
+            else:
+                # Each of 100,000 empty droplets is a cell with a small probability; together they would be taken for hundreds of cells.
+                spec_occ = spec_raw | {k: spec_raw[k][occ_keep_t] for k in ("Z", "L")}
+                found = score_doublets_nb_pu(mat_occ, phi_s, spec_occ, occ_starts, S, G_act, seed=self.seed, occupancy=occ_t[occ_keep_t])
+                dbl = no_doublets() | {"pi_d_batch": found["pi_d_batch"]}
+                dbl["log_bf"] = torch.log(occ_t.clamp_min(1e-30)).float()          # of an empty droplet only this is known
+                for name in ("doublet_prob", "log_bf"):
+                    dbl[name][occ_keep_t] = found[name]
+                del spec_occ, found
             doublet_prob = dbl["doublet_prob"]
             singlet_w = (1.0 - doublet_prob).clamp(min=0.05)
 
+            def aligned(Z, n_rounds):
+                """``Z`` with the batches aligned by the droplets that hold a cell, and the others placed as ``transform`` places a new droplet."""
+                if occ_keep_t is None:
+                    return batch_unique_safe_align(Z, b_idx, singlet_w, B, n_rounds=n_rounds, seed=self.seed, return_state=True)
+                Z_held, state = batch_unique_safe_align(Z[occ_keep_t], b_occ, singlet_w[occ_keep_t], B, n_rounds=n_rounds, seed=self.seed, return_state=True)
+                out = project_align_known_batches(Z, state, b_idx)
+                out[occ_keep_t] = Z_held
+                return out, state
+
             def rate_embedding():
-                return directmark_rate_svd(
-                    mat, phi_cell, L_eff, spec_raw["L_ref"], spec_raw["gene_weight"], K_star, device, seed=self.seed, mode="observed"
+                if mat_occ is None:
+                    return directmark_rate_svd(
+                        mat, phi_cell, L_eff, spec_raw["L_ref"], spec_raw["gene_weight"], K_star, device, seed=self.seed, mode="observed"
+                    )
+                fit = directmark_rate_svd(
+                    mat_occ, phi_cell[occ_keep_t], L_eff[occ_keep_t], spec_raw["L_ref"], spec_raw["gene_weight"], K_star, device, seed=self.seed, mode="observed"
                 )
+                fit["Z"] = project_directmark_frozen(mat, phi_cell, L_eff, fit["dm_plan"], fit["V"], device)
+                fit["U"] = fit["Z"] / fit["S"][None, :]
+                return fit
 
             # The rate embedding depends on raw counts, not the ambient estimate.
             # On CPU release the projected marks before materializing clean counts.
@@ -1525,11 +1553,7 @@ class Meniscus:
             if embed_only:
                 amb = no_soup(None)
             else:
-                Z_for_amb = (
-                    batch_unique_safe_align(spec_raw["Z"], b_idx, singlet_w, B, n_rounds=3, seed=self.seed)
-                    if B > 1
-                    else spec_raw["Z"]
-                )
+                Z_for_amb = aligned(spec_raw["Z"], 3)[0] if B > 1 else spec_raw["Z"]
                 # Droplets without a cell tell what is in the soup, unless the caller did, and are no cell type of their own. (Not where all
                 # droplets are alike, above: there, only their depth would tell them from cells, and what they hold is no evidence of soup.)
                 drained = False
@@ -1577,9 +1601,7 @@ class Meniscus:
                     spec_raw["flow_state"] = _fl_st
             if B > 1:
                 release_memory(device)
-                Z_final_ord, self.align_state_ = batch_unique_safe_align(
-                    spec_raw["Z"], b_idx, singlet_w, B, n_rounds=10, seed=self.seed, return_state=True
-                )
+                Z_final_ord, self.align_state_ = aligned(spec_raw["Z"], 10)
             else:
                 Z_final_ord = spec_raw["Z"]
                 self.align_state_ = None
@@ -1676,25 +1698,30 @@ class Meniscus:
         self.Z_ref_ = Z_final.detach()
         self._ood_ref_state_ = None
         if K_star > 0 and N_full >= 4:
-            k_loc = min(15, N_full - 1)
-            self_pos_r = torch.arange(N_full, dtype=torch.long, device=device)
-            ivf_z_tmp = build_ivf_index(self.Z_ref_, seed=self.seed) if N_full > 50_000 else None
-            d_loc_z, _ = gpu_batched_knn(self.Z_ref_, self.Z_ref_, k=k_loc, self_ref_pos=self_pos_r, ivf_index=ivf_z_tmp)
+            # What a new cell is compared with are the droplets that hold a cell, as if they alone had been fitted.
+            held_ref = None if occ_keep_t is None else occ_keep_t if s_inv_order is None else occ_keep_t[inv_t]
+            of_cells = lambda t, rows: t if rows is None else t[rows]
+            k_loc = min(15, stat_n - 1)
+            self_pos_r = torch.arange(stat_n, dtype=torch.long, device=device)
+            Z_ref_f = of_cells(self.Z_ref_, held_ref)
+            ivf_z_tmp = build_ivf_index(Z_ref_f, seed=self.seed) if stat_n > 50_000 else None
+            d_loc_z, _ = gpu_batched_knn(Z_ref_f, Z_ref_f, k=k_loc, self_ref_pos=self_pos_r, ivf_index=ivf_z_tmp)
             d_ref_local = d_loc_z.mean(dim=1).clamp(min=1e-6)
             if B > 1 and spec_raw.get("Z") is not None:
-                Z_raw_f = spec_raw["Z"].detach()
-                ivf_r_tmp = build_ivf_index(Z_raw_f, seed=self.seed) if N_full > 50_000 else None
+                Z_raw_f = of_cells(spec_raw["Z"].detach(), held_ref)
+                ivf_r_tmp = build_ivf_index(Z_raw_f, seed=self.seed) if stat_n > 50_000 else None
                 d_loc_raw, _ = gpu_batched_knn(Z_raw_f, Z_raw_f, k=k_loc, self_ref_pos=self_pos_r, ivf_index=ivf_r_tmp)
                 d_raw_ref_local = d_loc_raw.mean(dim=1).clamp(min=1e-6)
             else:
                 d_raw_ref_local = d_ref_local
 
             Z_ood_src = (spec_raw["Z"].detach()[s_order] if s_order is not None else spec_raw["Z"].detach()) if (B > 1 and spec_raw.get("Z") is not None) else Z_final_ord
-            M_ood = min(32, max(2, (int(K_star) + 2) * min(B, 4)), max(2, N_full // 15))
+            Z_ood_src = of_cells(Z_ood_src, occ_keep_t)
+            M_ood = min(32, max(2, (int(K_star) + 2) * min(B, 4)), max(2, stat_n // 15))
             c_ood_ord = fast_kmeans_anchors(Z_ood_src, M_ood, seed=self.seed)
             Y_ood = torch.zeros((M_ood, G_act), dtype=torch.float64, device=device)
-            L_ref_tot_ord = torch.zeros(N_full, dtype=torch.float64, device=device)
-            for _r0, _r1, _rl, _cl, _vl in mat.iter_blocks():
+            L_ref_tot_ord = torch.zeros(stat_n, dtype=torch.float64, device=device)
+            for _r0, _r1, _rl, _cl, _vl in mat_stat.iter_blocks():
                 if _rl.numel() == 0:
                     continue
                 _rg = _rl.long() + _r0
@@ -1706,8 +1733,8 @@ class Meniscus:
             P_ref_k = (Y_ood[keep_c] / c_sum[keep_c, None].clamp_min(1.0)).float()
             M_keep = int(P_ref_k.shape[0])
             sqrt_P_k = torch.sqrt(P_ref_k.clamp(min=0.0))
-            bc_ref = torch.zeros((N_full, M_keep), dtype=torch.float32, device=device)
-            for _r0, _r1, _rl, _cl, _vl in mat.iter_blocks():
+            bc_ref = torch.zeros((stat_n, M_keep), dtype=torch.float32, device=device)
+            for _r0, _r1, _rl, _cl, _vl in mat_stat.iter_blocks():
                 _nb = int(_rl.numel())
                 if _nb == 0:
                     continue
@@ -1717,11 +1744,11 @@ class Meniscus:
                     _sw = torch.sqrt((_vl[_p0:_p1].double() / L_ref_tot_ord[_rg].clamp_min(1.0)).clamp(min=0.0)).float()
                     bc_ref.index_add_(0, _rg, _sw[:, None] * sqrt_P_k[:, _cl[_p0:_p1].long()].T)
             k_best_r = torch.argmax(bc_ref, dim=1)
-            bc_best_r = bc_ref[torch.arange(N_full, device=device), k_best_r].clamp(0.0, 1.0)
-            L_eff_r = (L_ref_tot_ord / phi_cell.double().clamp_min(1e-6)).clamp_min(1.0).float()
-            e_pois_r = torch.empty(N_full, dtype=torch.float32, device=device)
-            for _s0 in range(0, N_full, 2048):
-                _e0 = min(N_full, _s0 + 2048)
+            bc_best_r = bc_ref[torch.arange(stat_n, device=device), k_best_r].clamp(0.0, 1.0)
+            L_eff_r = (L_ref_tot_ord / phi_stat.double().clamp_min(1e-6)).clamp_min(1.0).float()
+            e_pois_r = torch.empty(stat_n, dtype=torch.float32, device=device)
+            for _s0 in range(0, stat_n, 2048):
+                _e0 = min(stat_n, _s0 + 2048)
                 _pk = P_ref_k[k_best_r[_s0:_e0]]
                 _le = L_eff_r[_s0:_e0, None]
                 e_pois_r[_s0:_e0] = (_pk / (8.0 * _le * _pk + 1.0)).sum(dim=1)
@@ -1739,6 +1766,8 @@ class Meniscus:
                 else:
                     h_med_k[_km] = torch.median(h_ex_r)
                     h_mad_k[_km] = max(0.005, g_mad)
+            if held_ref is not None:                                           # a droplet without a cell is as far as can be from a cell
+                d_ref_local, d_raw_ref_local = (torch.full((N_full,), math.inf, device=device).masked_scatter_(held_ref, d) for d in (d_ref_local, d_raw_ref_local))
             self._ood_ref_state_ = {
                 "d_ref_local": d_ref_local.detach(),
                 "d_raw_ref_local": d_raw_ref_local.detach(),
@@ -1891,6 +1920,11 @@ class Meniscus:
                 batch_key=batch_key,
                 batch_idx=batch_idx,
             )
+
+    def _reference_cells(self) -> torch.Tensor | None:
+        """Rows of the fitted data that new cells are compared with; None: all. Droplets found empty have no finite distance to a cell."""
+        finite = torch.isfinite((getattr(self, "_ood_ref_state_", None) or {}).get("d_ref_local", torch.zeros(1)))
+        return None if bool(finite.all()) else torch.nonzero(finite).squeeze(1)
 
     def _transform_impl(
         self,
@@ -2130,6 +2164,10 @@ class Meniscus:
             Z_q, _ = project_anscombe_nb_frozen(mat_q, self.spec_state_, phi_cell=phi_q)
         align_st = getattr(self, "align_state_", None)
         Z_raw_ref = self.spec_state_.get("Z")
+        Z_ref, ref_scale, with_cell = self.Z_ref_, getattr(self, "_ood_ref_state_", None), self._reference_cells()
+        if with_cell is not None:
+            Z_ref, Z_raw_ref = Z_ref[with_cell], None if Z_raw_ref is None else Z_raw_ref[with_cell]
+            ref_scale = {k: ref_scale[k][with_cell] for k in ("d_ref_local", "d_raw_ref_local")}
         if not unseen_batch and len(self.phi_b_) > 1:
             kb_np = np.full(N_q, -1, dtype=np.int64)
             if b_raw_align is not None and align_st is not None:
@@ -2162,15 +2200,14 @@ class Meniscus:
                 sig = d_qu[:, sig_col : sig_col + 1].clamp(min=1e-4)
                 w_loc = torch.exp(-0.5 * (d_qu / sig) ** 2)
                 w_loc = w_loc / w_loc.sum(dim=1, keepdim=True).clamp(min=1e-8)
-                delta_ref = self.Z_ref_ - Z_raw_ref
+                delta_ref = Z_ref - Z_raw_ref
                 Z_shift = torch.empty_like(Z_qu)
                 for s0 in range(0, Z_qu.shape[0], 2048):
                     e0 = min(Z_qu.shape[0], s0 + 2048)
                     Z_shift[s0:e0] = (w_loc[s0:e0, :, None] * delta_ref[nbr_raw[s0:e0]]).sum(dim=1)
                 Z_q[u_idx_t] = Z_qu + Z_shift
-                ood_st = getattr(self, "_ood_ref_state_", None)
-                if ood_st is not None and "d_raw_ref_local" in ood_st:
-                    loc_r = _row_median(ood_st["d_raw_ref_local"][nbr_raw]).clamp(min=1e-6)
+                if ref_scale is not None and "d_raw_ref_local" in ref_scale:
+                    loc_r = _row_median(ref_scale["d_raw_ref_local"][nbr_raw]).clamp(min=1e-6)
                     ood_t[u_idx_t] = d_qu.mean(dim=1) / loc_r
                 else:
                     ood_t[u_idx_t] = d_qu.mean(dim=1)
@@ -2178,30 +2215,28 @@ class Meniscus:
             if np.any(other_m):
                 o_idx_t = torch.as_tensor(np.flatnonzero(other_m), dtype=torch.long, device=device)
                 Z_qo = Z_q[o_idx_t]
-                if self.Z_ref_.shape[0] > 50_000 and Z_qo.shape[0] > 512 and getattr(self, "_ivf_z_ref_", None) is None:
-                    self._ivf_z_ref_ = build_ivf_index(self.Z_ref_, seed=self.seed)
+                if Z_ref.shape[0] > 50_000 and Z_qo.shape[0] > 512 and getattr(self, "_ivf_z_ref_", None) is None:
+                    self._ivf_z_ref_ = build_ivf_index(Z_ref, seed=self.seed)
                 d_qo, nbr_o = gpu_batched_knn(
-                    Z_qo, self.Z_ref_, k=min(15, self.Z_ref_.shape[0]), ivf_index=getattr(self, "_ivf_z_ref_", None)
+                    Z_qo, Z_ref, k=min(15, Z_ref.shape[0]), ivf_index=getattr(self, "_ivf_z_ref_", None)
                 )
-                ood_st = getattr(self, "_ood_ref_state_", None)
-                if ood_st is not None and "d_ref_local" in ood_st:
-                    loc_o = _row_median(ood_st["d_ref_local"][nbr_o]).clamp(min=1e-6)
+                if ref_scale is not None and "d_ref_local" in ref_scale:
+                    loc_o = _row_median(ref_scale["d_ref_local"][nbr_o]).clamp(min=1e-6)
                     ood_t[o_idx_t] = d_qo.mean(dim=1) / loc_o
                 else:
                     ood_t[o_idx_t] = d_qo.mean(dim=1)
         else:
             use_raw_sp = bool(unseen_batch and len(self.phi_b_) > 1 and Z_raw_ref is not None)
-            ref_sp = Z_raw_ref if use_raw_sp else self.Z_ref_
+            ref_sp = Z_raw_ref if use_raw_sp else Z_ref
             ivf_attr = "_ivf_raw_ref_" if use_raw_sp else "_ivf_z_ref_"
             if ref_sp.shape[0] > 50_000 and Z_q.shape[0] > 512 and getattr(self, ivf_attr, None) is None:
                 setattr(self, ivf_attr, build_ivf_index(ref_sp, seed=self.seed))
             d_q, nbr_q = gpu_batched_knn(
                 Z_q, ref_sp, k=min(15, ref_sp.shape[0]), ivf_index=getattr(self, ivf_attr, None)
             )
-            ood_st = getattr(self, "_ood_ref_state_", None)
             loc_key = "d_raw_ref_local" if use_raw_sp else "d_ref_local"
-            if ood_st is not None and loc_key in ood_st:
-                loc_q = _row_median(ood_st[loc_key][nbr_q]).clamp(min=1e-6)
+            if ref_scale is not None and loc_key in ref_scale:
+                loc_q = _row_median(ref_scale[loc_key][nbr_q]).clamp(min=1e-6)
                 ood_t = d_q.mean(dim=1) / loc_q
             else:
                 ood_t = d_q.mean(dim=1)
@@ -2732,14 +2767,25 @@ class Meniscus:
         m.M_lin_ = int(meta["M_lin"])
         m.batch_label_map_ = _dec_map(meta.get("batch_label_map"))
         m.sample_label_map_ = _dec_map(meta.get("sample_label_map"))
+        # Derived state: existing checkpoint files need no new fields.
+        if "ood_d_ref_local" in data:
+            m._ood_ref_state_ = {
+                k_o: torch.as_tensor(data[f"ood_{k_o}"], dtype=torch.float32, device=dev)
+                for k_o in ("d_ref_local", "d_raw_ref_local", "P_ref_k", "h_med_k", "h_mad_k")
+                if f"ood_{k_o}" in data
+            }
+        else:
+            m._ood_ref_state_ = None
         m._ivf_z_ref_ = None
         m._ivf_raw_ref_ = None
+        with_cell = m._reference_cells()
         for attr_name, key_pfx, ref_t in (
             ("_ivf_z_ref_", "ivf_z", m.Z_ref_),
             ("_ivf_raw_ref_", "ivf_raw", m.spec_state_["Z"]),
         ):
             if f"{key_pfx}_centroids" in data:
                 ro = torch.as_tensor(data[f"{key_pfx}_ref_ord"], dtype=torch.long, device=dev)
+                ref_t = ref_t if with_cell is None else ref_t[with_cell]
                 setattr(m, attr_name, {
                     "centroids": torch.as_tensor(data[f"{key_pfx}_centroids"], dtype=torch.float32, device=dev),
                     "ref_ord": ro,
@@ -2758,15 +2804,6 @@ class Meniscus:
             }
         else:
             m.align_state_ = None
-        # Derived state: existing checkpoint files need no new fields.
-        if "ood_d_ref_local" in data:
-            m._ood_ref_state_ = {
-                k_o: torch.as_tensor(data[f"ood_{k_o}"], dtype=torch.float32, device=dev)
-                for k_o in ("d_ref_local", "d_raw_ref_local", "P_ref_k", "h_med_k", "h_mad_k")
-                if f"ood_{k_o}" in data
-            }
-        else:
-            m._ood_ref_state_ = None
         m._query_response_ = None
         m.fitted_ = True
         return m

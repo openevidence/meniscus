@@ -79,7 +79,7 @@ The figure shows doublet detection, ambient RNA removal, the influence of sequen
 - **Sequencing depth:** After cells are thinned to a third of their molecules, a linear probe cannot tell them from the others (mean AUROC 0.50, which is chance). A quadratic probe reaches 0.51 for cells in the fit and 0.53 for new ones.
 - **Batch integration:** On seven open atlases of raw counts, the mean scIB score is 0.711. PCA of scaled data followed by Harmony scores higher (0.736, and higher on all seven), and Scanpy PCA without batch correction lower (0.581 unscaled, 0.628 scaled). Meniscus gives this integration in the same pass that cleans the counts and calls doublets; where integration alone matters, Harmony is the stronger choice today.
 - **No false structure:** Simulated counts without cell types, ambient RNA or doublets lose no counts and give no doublets, and no component is found in noise with the depths of real blood cells, from 5,000 to 100,000 cells. Of 288 on/off matrices without structure, 5 show a component, all of them with 98% of entries filled.
-- **Speed and memory:** On one L40S GPU, 119,000 cells take 4.8 minutes. An atlas of 1.26 million lupus blood cells, read from disk, takes 16 minutes and 18.2 GiB of GPU and host memory together. On eight processor threads, 300,000 simulated cells take 36 minutes and 10.4 GiB.
+- **Speed and memory:** On one L40S GPU, 119,000 cells take 4.9 minutes. An atlas of 1.26 million lupus blood cells, read from disk, takes 17 minutes and 18.2 GiB of GPU and host memory together. On eight processor threads, 300,000 simulated cells take 36 minutes and 10.5 GiB.
 
 ## How It Works
 
@@ -92,7 +92,7 @@ Meniscus fits a single Negative Binomial count model directly to raw molecules i
 - **Nearly pure samples:** Where one cell type makes up more than about 95% of a sample, its cells resemble the ambient RNA. In simulations they were sometimes marked as empty droplets, and doublets of two cell types were often missed. Check `meniscus_is_empty` before you drop droplets.
 - **One gene in nearly every cell:** When a gene of a few cells makes up much of the ambient RNA, as *Ttr* does in some mouse brain samples, Meniscus can take it for RNA that every cell makes a little of, and leaves it in most cells.
 - **Deep full-length counts:** On Smart-seq2 muscle, Meniscus keeps components that no cell-type label explains, and its integration score there is well below that of Harmony.
-- **Continuous development:** Cells on the way between two cell types can look like doublets of both. In simulated paths without any doublet, 9% to 13% of cells were called. Check the calls along a trajectory before you drop them.
+- **Continuous development:** Cells on the way between two cell types can look like doublets of both. In simulated paths without any doublet, 9% to 13% of cells were called. In other simulated paths, 13% to 15% of the cells were marked as empty droplets. Check both along a trajectory before you drop cells.
 - **Cells of equal depth:** Ambient RNA is told from native RNA by how counts grow with depth. Where all cells have nearly the same depth (a spread of 5% or less, as after downsampling), none is removed, even with empty droplets.
 - **Homotypic doublets:** Like all expression-based methods, Meniscus detects doublets formed from distinct cell states and cannot identify two identical cells from expression alone.
 

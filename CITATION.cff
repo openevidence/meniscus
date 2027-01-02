@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use Meniscus in your work, please cite it using the metadata below."
 title: "Meniscus: Zero-Tuning Unified Single-Cell RNA-seq Preprocessing"
 type: software
-version: "0.24.0"
-date-released: "2026-12-31"
+version: "0.24.1"
+date-released: "2027-01-01"
 license: MIT
 repository-code: "https://github.com/openevidence/meniscus"
 authors:

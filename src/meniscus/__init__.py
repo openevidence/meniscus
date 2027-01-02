@@ -4,7 +4,7 @@ import os as _os
 
 _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-__version__ = "0.24.0"
+__version__ = "0.24.1"
 __all__ = ["Meniscus", "embed", "PbxError", "PbxReader", "is_pbx_source", "read_pbx", "__version__"]
 _WHERE = {"Meniscus": "model", "embed": "model", "PbxError": "_pbx", "PbxReader": "_pbx", "is_pbx_source": "_pbx", "read_pbx": "_pbx"}
 
